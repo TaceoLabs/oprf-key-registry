@@ -24,6 +24,7 @@ The registry is a deployed, upgradeable contract. Storage layout is a hard const
 
 - Never modify, reorder or remove state in a released contract. A released contract keeps its name forever (`OprfKeyRegistry`, `OprfKeyRegistryV2`, ...) and is the reference for storage validation of the next version.
 - Changes go into the next version, staged as `src/Unreleased<Name>VN.sol` inheriting the previous released version, with `/// @custom:oz-upgrades-from <Previous>` and a NatSpec change list. There is intentionally no `__gap`.
+- A version that drops behavior of the previous one does not inherit it. It re-declares the previous storage layout slot by slot, keeps unused state as `__deprecated_*` placeholders and appends new state (see `RELEASING.md`). The upgrade validation is what proves the layouts match.
 - Changing a released contract's behavior is a breaking change for deployed networks. Only do it when asked, and call it out.
 - Every new version needs behavior tests plus an upgrade test that deploys the previous version, runs a flow, upgrades and checks state is preserved (pattern: `test/OprfKeyRegistryUpgrade.t.sol`).
 - Follow `RELEASING.md` for staging, cutting releases and upgrading the proxy.

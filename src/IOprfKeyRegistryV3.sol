@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {BabyJubJub} from "@taceo/babyjubjub/BabyJubJub.sol";
+
+/// @title OPRF Key Registry V3 interface
+/// @notice The registry is the public starting and ending point of an off-chain key generation or reshare.
+/// It starts a session, registers its result once every participant signed it, and lets the admin abort it.
+/// No protocol message goes on-chain.
+interface IOprfKeyRegistryV3 {
+    // ==================================
+    //              TYPES
+    // ==================================
+
+    /// @notice The state of a session. A session ends exactly once, either registered or aborted.
+    enum SessionStatus {
+        NONE,
+        ACTIVE,
+        REGISTERED,
+        ABORTED
+    }
+
+    /// @notice Whether a session generates a new key or reshares an existing one.
+    enum SessionKind {
+        KEY_GEN,
+        RESHARE
+    }
+
+    /// @notice A key generation or reshare run. Fits one storage slot. A session stays stored after it ends, so its
+    /// status tells the nodes whether it was registered or aborted.
+    /// @param oprfKeyId The OPRF key the session belongs to.
+    /// @param producers Bitmask of the party ids that contribute: bit `i` is set iff party `i` is a producer.
+    /// A key generation sets the bits of all parties. The registry supports at most 16 parties.
+    /// @param kind Key generation or reshare.
+    /// @param status The status of the session.
+    struct Session {
+        uint160 oprfKeyId;
+        uint16 producers;
+        SessionKind kind;
+        SessionStatus status;
+    }
+
+    /// @notice A registered OPRF key.
+    /// @param key The OPRF public key. Empty until a key generation is registered.
+    /// @param epoch The id of the session that registered the current shares of the key. It increases with every
+    /// registration but is not consecutive and does not start at 0, so consumers must treat it as a label.
+    /// @param deleted Whether the key was deleted. A deleted key id can never be used again.
+    /// @param activeSessionId The id of the active session of the key, or 0 if there is none.
+    struct OprfKey {
+        BabyJubJub.Affine key;
+        uint32 epoch;
+        bool deleted;
+        uint32 activeSessionId;
+    }
+
+    /// @notice The result of a session, signed by every participant as EIP-712 typed data.
+    /// @param sessionId The session the result belongs to.
+    /// @param oprfKeyId The OPRF key of the session.
+    /// @param oprfPublicKey The OPRF public key. For a reshare this is the registered key.
+    /// @param transcriptHash The hash over the session context and the round 1 messages of all producers.
+    struct Result {
+        uint32 sessionId;
+        uint160 oprfKeyId;
+        BabyJubJub.Affine oprfPublicKey;
+        bytes32 transcriptHash;
+    }
+
+    // ==================================
+    //              EVENTS
+    // ==================================
+
+    /// @notice Emitted when `initKeyGen` starts a key generation.
+    /// @param sessionId The id of the new session.
+    /// @param oprfKeyId The OPRF key to generate.
+    event KeyGenStarted(uint32 indexed sessionId, uint160 indexed oprfKeyId);
+
+    /// @notice Emitted when `initReshare` starts a reshare.
+    /// @param sessionId The id of the new session.
+    /// @param oprfKeyId The OPRF key to reshare.
+    /// @param producers Bitmask of the producing party ids.
+    event ReshareStarted(uint32 indexed sessionId, uint160 indexed oprfKeyId, uint16 producers);
+
+    /// @notice Emitted when `finalize` registers the result of a session.
+    /// @param sessionId The id of the session.
+    /// @param oprfKeyId The OPRF key of the session.
+    event SessionRegistered(uint32 indexed sessionId, uint160 indexed oprfKeyId);
+
+    /// @notice Emitted when `abort` ends a session without a result.
+    /// @param sessionId The id of the session.
+    /// @param oprfKeyId The OPRF key of the session.
+    event SessionAborted(uint32 indexed sessionId, uint160 indexed oprfKeyId);
+
+    /// @notice Emitted when `deleteKey` deletes a registered OPRF key.
+    /// @param oprfKeyId The OPRF key that was deleted.
+    event KeyDeleted(uint160 indexed oprfKeyId);
+
+    /// @notice Emitted when `addKeyGenAdmin` grants an address key-generation admin permissions.
+    /// @param admin The admin address that was registered.
+    event KeyGenAdminRegistered(address indexed admin);
+
+    /// @notice Emitted when `revokeKeyGenAdmin` removes an address's key-generation admin permissions.
+    /// @param admin The admin address that was revoked.
+    event KeyGenAdminRevoked(address indexed admin);
+
+    /// @notice Emitted for each peer slot when `registerOprfPeers` changes the address occupying that party id.
+    /// @param partyId The party id whose peer address changed.
+    /// @param oldPeer The previous address, or the zero address on the first registration.
+    /// @param newPeer The new address.
+    event OprfPeerChanged(uint16 indexed partyId, address indexed oldPeer, address indexed newPeer);
+
+    // ==================================
+    //              ERRORS
+    // ==================================
+
+    /// @notice Thrown when the caller is not a key-generation admin.
+    error OnlyAdmin();
+
+    /// @notice Thrown when the contract has not completed `registerOprfPeers` yet.
+    error NotReady();
+
+    /// @notice Thrown when a proxy call is made before the implementation has been initialized.
+    error ImplementationNotInitialized();
+
+    /// @notice Thrown when `registerOprfPeers` is called with a different number of addresses than `numPeers`.
+    /// @param expectedParties The expected number of peer addresses.
+    error UnexpectedAmountPeers(uint256 expectedParties);
+
+    /// @notice Thrown when `registerOprfPeers` is called with duplicate addresses.
+    error PartiesNotDistinct();
+
+    /// @notice Thrown when a configuration has more parties than the producer bitmask holds.
+    /// @param numPeers The number of parties that was requested.
+    error TooManyPeers(uint256 numPeers);
+
+    /// @notice Thrown when an address is not a registered OPRF peer.
+    error NotAParticipant();
+
+    /// @notice Thrown when an OPRF key id is zero.
+    error InvalidKeyId();
+
+    /// @notice Thrown when an operation references an OPRF key that has no registered public key.
+    /// @param id The unknown OPRF key id.
+    error UnknownId(uint160 id);
+
+    /// @notice Thrown when an operation references an OPRF key that was deleted.
+    /// @param id The deleted OPRF key id.
+    error DeletedId(uint160 id);
+
+    /// @notice Thrown when `initKeyGen` is called for a key id that already has a public key.
+    /// @param id The OPRF key id.
+    error AlreadyRegistered(uint160 id);
+
+    /// @notice Thrown when an operation needs the key to have no active session, but it has one.
+    /// @param id The OPRF key id.
+    /// @param sessionId The active session.
+    error SessionActive(uint160 id, uint32 sessionId);
+
+    /// @notice Thrown when an operation references a session that is not active.
+    /// @param sessionId The session id.
+    error SessionNotActive(uint32 sessionId);
+
+    /// @notice Thrown when the producers of a reshare are not a set of exactly `threshold` registered parties.
+    /// @param producers The rejected bitmask.
+    error InvalidProducers(uint16 producers);
+
+    /// @notice Thrown when the signatures of `finalize` are not exactly one valid signature per participant.
+    error InvalidSignatures();
+
+    /// @notice Thrown when the result of a reshare does not carry the registered public key.
+    error PublicKeyMismatch();
+
+    /// @notice Thrown when `initReshare` would start a session that is not above the epoch of the key.
+    /// @param id The OPRF key id.
+    /// @param epoch The current epoch of the key.
+    error SessionIdNotAboveEpoch(uint160 id, uint32 epoch);
+
+    // ==================================
+    //         OWNER FUNCTIONS
+    // ==================================
+
+    /// @notice Registers the OPRF peers and assigns party ids by position. Reverts while a session is active.
+    /// @param peerAddresses The peer addresses, `numPeers` many and distinct.
+    function registerOprfPeers(address[] calldata peerAddresses) external;
+
+    /// @notice Grants key-generation admin permissions to an address.
+    /// @param admin The admin address to register.
+    function addKeyGenAdmin(address admin) external;
+
+    /// @notice Revokes key-generation admin permissions from an address.
+    /// @param admin The admin address to revoke.
+    function revokeKeyGenAdmin(address admin) external;
+
+    /// @notice Stops `initKeyGen` and `initReshare`. Running sessions can still be finalized or aborted.
+    function pause() external;
+
+    /// @notice Resumes `initKeyGen` and `initReshare`.
+    function unpause() external;
+
+    // ==================================
+    //         ADMIN FUNCTIONS
+    // ==================================
+
+    /// @notice Starts a key generation for a new OPRF key id with all parties as producers.
+    /// @param oprfKeyId The OPRF key id. Must be non-zero, unused and not deleted.
+    /// @return sessionId The id of the new session.
+    function initKeyGen(uint160 oprfKeyId) external returns (uint32 sessionId);
+
+    /// @notice Starts a reshare of a registered key. The registry derives the producers: starting at party id
+    /// `sessionId mod numPeers`, the next `threshold` party ids, wrapping around. This assumes that every party
+    /// holds a share of the key.
+    /// @param oprfKeyId The registered OPRF key id.
+    /// @return sessionId The id of the new session.
+    function initReshare(uint160 oprfKeyId) external returns (uint32 sessionId);
+
+    /// @notice Starts a reshare of a registered key with explicit producers, for maintenance such as replacing
+    /// a node operator.
+    /// @param oprfKeyId The registered OPRF key id.
+    /// @param producers Bitmask of the producing party ids. Exactly `threshold` bits within `numPeers` must be set.
+    /// @return sessionId The id of the new session.
+    function initReshare(uint160 oprfKeyId, uint16 producers) external returns (uint32 sessionId);
+
+    /// @notice Ends an active session without a result by setting it to `ABORTED`. The key id can be started again
+    /// with a new session.
+    /// @param sessionId The active session to abort.
+    function abort(uint32 sessionId) external;
+
+    /// @notice Deletes a registered OPRF key. Reverts for an unknown or deleted key, and while a session of the
+    /// key is active. The key id is appended to the deletion list and can never be used again.
+    /// @param oprfKeyId The OPRF key id to delete.
+    function deleteKey(uint160 oprfKeyId) external;
+
+    // ==================================
+    //         PUBLIC FUNCTIONS
+    // ==================================
+
+    /// @notice Registers the result of an active session. The signatures are the authorization, so anyone who holds
+    /// them can call this. Sets the epoch of the key to the session id and sets the session to `REGISTERED`.
+    /// @param result The result of the session.
+    /// @param signatures One EIP-712 signature over `result` per registered participant, in party id order.
+    function finalize(Result calldata result, bytes[] calldata signatures) external;
+
+    // ==================================
+    //              VIEWS
+    // ==================================
+
+    /// @notice Returns a session, including one that has ended.
+    /// @param sessionId The session id.
+    /// @return The session. Its status is `NONE` for an id that was never used.
+    function getSession(uint32 sessionId) external view returns (Session memory);
+
+    /// @notice Returns all active sessions. Only key-gen admins start sessions and a key has at most one active
+    /// session, so the set stays small.
+    /// @return sessionIds The ids of the active sessions, in no particular order.
+    /// @return sessions The sessions, in the order of `sessionIds`.
+    function getActiveSessions() external view returns (uint32[] memory sessionIds, Session[] memory sessions);
+
+    /// @notice Returns the OPRF public key of a registered key.
+    /// @param oprfKeyId The OPRF key id.
+    function getOprfPublicKey(uint160 oprfKeyId) external view returns (BabyJubJub.Affine memory);
+
+    /// @notice Returns the OPRF public key of a registered key together with its epoch.
+    /// @param oprfKeyId The OPRF key id.
+    /// @return key The OPRF public key.
+    /// @return epoch The id of the session that registered the current shares.
+    function getOprfPublicKeyAndEpoch(uint160 oprfKeyId)
+        external
+        view
+        returns (BabyJubJub.Affine memory key, uint32 epoch);
+
+    /// @notice The number of entries in the append-only list of deleted key ids.
+    function deletedKeyCount() external view returns (uint256);
+
+    /// @notice Returns a range of the list of deleted key ids.
+    /// @param from The first index.
+    /// @param to The index after the last one. Must not exceed `deletedKeyCount()`.
+    function getDeletedKeyIds(uint256 from, uint256 to) external view returns (uint160[] memory);
+
+    /// @notice Returns the registered peer addresses, indexed by party id.
+    function getPeerAddresses() external view returns (address[] memory);
+
+    /// @notice Returns the party id of a registered OPRF peer. Reverts with `NotAParticipant` otherwise.
+    /// @param participant The peer address.
+    function getPartyIdForParticipant(address participant) external view returns (uint256);
+
+    /// @notice Whether the contract is ready, i.e. `registerOprfPeers` has completed.
+    function isContractReady() external view returns (bool);
+
+    /// @notice Returns whether the given address is a key-generation admin.
+    /// @param admin The address to check.
+    function keygenAdmins(address admin) external view returns (bool);
+
+    /// @notice The number of key-generation admins.
+    function amountKeygenAdmins() external view returns (uint256);
+
+    /// @notice The threshold of the setup.
+    function threshold() external view returns (uint16);
+
+    /// @notice The number of parties of the setup.
+    function numPeers() external view returns (uint16);
+}

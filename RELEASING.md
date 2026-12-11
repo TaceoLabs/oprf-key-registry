@@ -11,6 +11,11 @@ it serves as the reference for storage-layout validation of the next version.
    append-only via inheritance: never modify or reorder state in a released contract, only append
    new variables in the derived contract. There is intentionally no `__gap` (see the note in
    `OprfKeyRegistry.sol`).
+   A version that drops behavior of the previous one (for example V3, which removes the on-chain
+   rounds) does not inherit it. It re-declares the previous storage layout slot by slot instead, in
+   the same order and with the same types. State it no longer uses stays as a `__deprecated_*`
+   placeholder (annotated `@custom:oz-renamed-from`), because removing it would shift the slots
+   after it; the new version never writes it. New state is appended after the re-declared layout.
 2. Annotate the contract with `/// @custom:oz-upgrades-from <PreviousContract>` and keep a
    NatSpec change list of everything the version adds.
 3. If the new version adds state that needs initialization, add an
