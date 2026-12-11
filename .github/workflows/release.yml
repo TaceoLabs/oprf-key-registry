@@ -31,7 +31,7 @@ jobs:
           OUTPUT: CHANGELOG.md
 
       - name: Open changelog PR
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           base: main
           branch: changelog/${{ github.ref_name }}
@@ -54,6 +54,6 @@ jobs:
           OUTPUT: RELEASE_NOTES.md
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           body_path: RELEASE_NOTES.md
