@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {IOprfKeyRegistryV3} from "./IOprfKeyRegistryV3.sol";
@@ -21,8 +22,10 @@ import {OprfKeyGen} from "./OprfKeyGen.sol";
 ///   the active session of the key.
 /// - Adds the session counter, the sessions, the index of the active sessions and the append-only list of deleted
 ///   key ids.
+/// - Adds a pause switch for the owner (`PausableUpgradeable`, namespaced storage): while paused, `initKeyGen` and
+///   `initReshare` revert. Running sessions can still be finalized or aborted.
 /// @custom:oz-upgrades-from OprfKeyRegistryV2
-contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable {
+contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, PausableUpgradeable, UUPSUpgradeable {
     // ==================================
     //   STORAGE: LAYOUT OF V2, DO NOT REORDER
     // ==================================
@@ -74,6 +77,16 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
         _disableInitializers();
+    }
+
+    /// @notice Stops `initKeyGen` and `initReshare`. Running sessions can still be finalized or aborted.
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    /// @notice Resumes `initKeyGen` and `initReshare`.
+    function unpause() external onlyOwner {
+        _unpause();
     }
 
     function _authorizeUpgrade(address newImplementation) internal virtual override onlyOwner {}

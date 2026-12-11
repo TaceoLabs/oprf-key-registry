@@ -190,11 +190,19 @@ interface IOprfKeyRegistryV3 {
     /// @param admin The admin address to revoke.
     function revokeKeyGenAdmin(address admin) external;
 
-    /// @notice Stops `initKeyGen` and `initReshare`. Running sessions can still be finalized or aborted.
+    // ==================================
+    //     MAINTENANCE FUNCTIONS (PAUSABLE)
+    // ==================================
+
+    /// @notice Stops `initKeyGen` and `initReshare`, for example during an incident or a maintenance window.
+    /// Running sessions can still be finalized or aborted. Only the owner can call it.
     function pause() external;
 
-    /// @notice Resumes `initKeyGen` and `initReshare`.
+    /// @notice Resumes `initKeyGen` and `initReshare`. Only the owner can call it.
     function unpause() external;
+
+    /// @notice Whether the registry is paused, i.e. `initKeyGen` and `initReshare` revert.
+    function paused() external view returns (bool);
 
     // ==================================
     //         ADMIN FUNCTIONS
