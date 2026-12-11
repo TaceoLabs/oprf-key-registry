@@ -6,6 +6,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+import {BabyJubJub} from "@taceo/babyjubjub/BabyJubJub.sol";
 import {IOprfKeyRegistryV3} from "./IOprfKeyRegistryV3.sol";
 import {OprfKeyGen} from "./OprfKeyGen.sol";
 
@@ -24,11 +25,14 @@ import {OprfKeyGen} from "./OprfKeyGen.sol";
 ///   key ids.
 /// - Adds a pause switch for the owner (`PausableUpgradeable`, namespaced storage): while paused, `initKeyGen` and
 ///   `initReshare` revert. Running sessions can still be finalized or aborted.
-/// - Adds `initialize` for new deployments. It is `reinitializer(2)`, since V1 used version 1.
+/// - Adds `initialize` for new deployments and `initializeV3` for the upgrade of an existing V2 deployment. Both are
+///   `reinitializer(2)`, so whichever runs first locks the other.
 /// @custom:oz-upgrades-from OprfKeyRegistryV2
 contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, PausableUpgradeable, UUPSUpgradeable {
+    using BabyJubJub for BabyJubJub.Affine;
+
     /// @notice The most parties the registry supports, the width of the producer bitmask of a session.
-    uint16 public constant MAX_PEERS = 16;
+    uint16 public constant MAX_PEERS = 64;
 
     /// @dev The session id of the first session of a new deployment. 0 is reserved for "no active session".
     uint32 internal constant FIRST_SESSION_ID = 1;
@@ -72,8 +76,8 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     //   STORAGE: ADDED IN V3, APPEND ONLY
     // ==================================
 
-    /// @dev The id the next session gets. Never reset, so session ids are unique across all keys.
-    uint32 internal nextSessionId;
+    /// @notice The id the next session gets. Never reset, so session ids are unique across all keys.
+    uint32 public nextSessionId;
     /// @dev Every session ever started, by session id. Ended sessions keep their final status for `getSession`.
     mapping(uint32 => IOprfKeyRegistryV3.Session) internal sessions;
     /// @dev The ids of the sessions that are neither registered nor aborted, for `getActiveSessions`.
@@ -105,6 +109,20 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         nextSessionId = FIRST_SESSION_ID;
     }
 
+    /// @notice Initializes the upgrade of a V2 deployment. Call it through `upgradeToAndCall` as the owner.
+    /// @param firstSessionId The id of the first session. Must be above the highest epoch in use, which cannot be
+    /// checked here since keys are not enumerable. `initReshare` guards it per key.
+    /// @param deletedIds The ids of the keys deleted under V2. They are marked as deleted and appended to the
+    /// deletion list, so every node applies them again.
+    function initializeV3(uint32 firstSessionId, uint160[] calldata deletedIds) external reinitializer(2) onlyOwner {
+        if (firstSessionId == 0) revert IOprfKeyRegistryV3.InvalidFirstSessionId();
+        __Pausable_init();
+        nextSessionId = firstSessionId;
+        for (uint256 i = 0; i < deletedIds.length; ++i) {
+            _carryOverDeletedKey(deletedIds[i]);
+        }
+    }
+
     /// @notice Stops `initKeyGen` and `initReshare`. Running sessions can still be finalized or aborted.
     function pause() external onlyOwner {
         _pause();
@@ -113,6 +131,47 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// @notice Resumes `initKeyGen` and `initReshare`.
     function unpause() external onlyOwner {
         _unpause();
+    }
+
+    /// @notice Returns the OPRF public key of a registered key.
+    /// @param oprfKeyId The OPRF key id.
+    function getOprfPublicKey(uint160 oprfKeyId) external view returns (BabyJubJub.Affine memory) {
+        return _getRegisteredKey(oprfKeyId).key;
+    }
+
+    /// @notice Returns a registered key: its OPRF public key, its epoch and the id of its active session.
+    /// @param oprfKeyId The OPRF key id.
+    function getOprfPublicKeyAndEpoch(uint160 oprfKeyId) external view returns (IOprfKeyRegistryV3.OprfKey memory) {
+        return _getRegisteredKey(oprfKeyId);
+    }
+
+    /// @notice The number of entries in the append-only list of deleted key ids.
+    function deletedKeyCount() external view returns (uint256) {
+        return deletedKeyIds.length;
+    }
+
+    /// @notice Returns a range of the list of deleted key ids.
+    /// @param from The first index.
+    /// @param to The index after the last one. Must not exceed `deletedKeyCount()`.
+    function getDeletedKeyIds(uint256 from, uint256 to) external view returns (uint160[] memory ids) {
+        if (from > to || to > deletedKeyIds.length) revert IOprfKeyRegistryV3.InvalidRange(from, to);
+        ids = new uint160[](to - from);
+        for (uint256 i = 0; i < ids.length; ++i) {
+            ids[i] = deletedKeyIds[from + i];
+        }
+    }
+
+    /// @notice Returns the registered peer addresses, indexed by party id.
+    function getPeerAddresses() external view returns (address[] memory) {
+        return peerAddresses;
+    }
+
+    /// @notice Returns the party id of a registered OPRF peer. Reverts with `NotAParticipant` otherwise.
+    /// @param participant The peer address.
+    function getPartyIdForParticipant(address participant) external view returns (uint256) {
+        OprfKeyGen.OprfPeer memory peer = addressToPeer[participant];
+        if (!peer.isParticipant) revert IOprfKeyRegistryV3.NotAParticipant();
+        return peer.partyId;
     }
 
     function _requireValidSetup(uint16 _threshold, uint16 _numPeers) internal pure {
@@ -126,6 +185,31 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         keygenAdmins[admin] = true;
         amountKeygenAdmins += 1;
         emit IOprfKeyRegistryV3.KeyGenAdminRegistered(admin);
+    }
+
+    /// @dev Only accepts a key that V2 deleted: listing a live key would make every node drop its shares.
+    function _carryOverDeletedKey(uint160 oprfKeyId) internal {
+        if (!_isDeletedUnderV2(oprfKeyId)) revert IOprfKeyRegistryV3.KeyNotDeleted(oprfKeyId);
+        IOprfKeyRegistryV3.OprfKey storage registered = oprfKeys[oprfKeyId];
+        if (registered.deleted) revert IOprfKeyRegistryV3.DeletedId(oprfKeyId);
+        registered.deleted = true;
+        deletedKeyIds.push(oprfKeyId);
+        emit IOprfKeyRegistryV3.KeyDeleted(oprfKeyId);
+    }
+
+    function _getRegisteredKey(uint160 oprfKeyId) internal view returns (IOprfKeyRegistryV3.OprfKey storage) {
+        if (_isDeleted(oprfKeyId)) revert IOprfKeyRegistryV3.DeletedId(oprfKeyId);
+        IOprfKeyRegistryV3.OprfKey storage registered = oprfKeys[oprfKeyId];
+        if (registered.key.isEmpty()) revert IOprfKeyRegistryV3.UnknownId(oprfKeyId);
+        return registered;
+    }
+
+    function _isDeleted(uint160 oprfKeyId) internal view returns (bool) {
+        return oprfKeys[oprfKeyId].deleted || _isDeletedUnderV2(oprfKeyId);
+    }
+
+    function _isDeletedUnderV2(uint160 oprfKeyId) internal view returns (bool) {
+        return __deprecated_runningKeyGens[oprfKeyId].currentRound == OprfKeyGen.Round.DELETED;
     }
 
     function _authorizeUpgrade(address newImplementation) internal virtual override onlyOwner {}
