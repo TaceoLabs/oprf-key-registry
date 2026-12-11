@@ -22,6 +22,8 @@ contract OprfKeyRegistryV3InitTest is OprfKeyRegistryV3TestBase {
         assertEq(registry.amountKeygenAdmins(), 1);
         assertEq(registry.threshold(), THRESHOLD);
         assertEq(registry.numPeers(), NUM_PEERS);
+        assertEq(registry.nextSessionId(), 1);
+        assertEq(registry.deletedKeyCount(), 0);
         assertFalse(registry.isContractReady());
         assertFalse(registry.paused());
     }
@@ -37,6 +39,11 @@ contract OprfKeyRegistryV3InitTest is OprfKeyRegistryV3TestBase {
     function test_Initialize_RevertsWhenCalledTwice() public {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         registry.initialize(initOwner, taceoAdmin, THRESHOLD, NUM_PEERS);
+    }
+
+    function test_InitializeV3_RevertsAfterInitialize() public {
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        registry.initializeV3(100, new uint160[](0));
     }
 
     function test_Implementation_CannotBeInitialized() public {

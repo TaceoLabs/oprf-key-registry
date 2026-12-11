@@ -30,12 +30,12 @@ interface IOprfKeyRegistryV3 {
     /// status tells the nodes whether it was registered or aborted.
     /// @param oprfKeyId The OPRF key the session belongs to.
     /// @param producers Bitmask of the party ids that contribute: bit `i` is set iff party `i` is a producer.
-    /// A key generation sets the bits of all parties. The registry supports at most 16 parties.
+    /// A key generation sets the bits of all parties. The registry supports at most 64 parties.
     /// @param kind Key generation or reshare.
     /// @param status The status of the session.
     struct Session {
         uint160 oprfKeyId;
-        uint16 producers;
+        uint64 producers;
         SessionKind kind;
         SessionStatus status;
     }
@@ -78,7 +78,7 @@ interface IOprfKeyRegistryV3 {
     /// @param sessionId The id of the new session.
     /// @param oprfKeyId The OPRF key to reshare.
     /// @param producers Bitmask of the producing party ids.
-    event ReshareStarted(uint32 indexed sessionId, uint160 indexed oprfKeyId, uint16 producers);
+    event ReshareStarted(uint32 indexed sessionId, uint160 indexed oprfKeyId, uint64 producers);
 
     /// @notice Emitted when `finalize` registers the result of a session.
     /// @param sessionId The id of the session.
@@ -137,6 +137,18 @@ interface IOprfKeyRegistryV3 {
     /// @param numPeers The number of parties.
     error InvalidThreshold(uint16 threshold, uint16 numPeers);
 
+    /// @notice Thrown when the upgrade is initialized with the session id 0, which is reserved.
+    error InvalidFirstSessionId();
+
+    /// @notice Thrown when the upgrade lists a key id that the previous version did not delete.
+    /// @param id The OPRF key id.
+    error KeyNotDeleted(uint160 id);
+
+    /// @notice Thrown when a range of a list is reversed or exceeds the list.
+    /// @param from The first index.
+    /// @param to The index after the last one.
+    error InvalidRange(uint256 from, uint256 to);
+
     /// @notice Thrown when an address is not a registered OPRF peer.
     error NotAParticipant();
 
@@ -166,7 +178,7 @@ interface IOprfKeyRegistryV3 {
 
     /// @notice Thrown when the producers of a reshare are not a set of exactly `threshold` registered parties.
     /// @param producers The rejected bitmask.
-    error InvalidProducers(uint16 producers);
+    error InvalidProducers(uint64 producers);
 
     /// @notice Thrown when the signatures of `finalize` are not exactly one valid signature per participant.
     error InvalidSignatures();
@@ -230,7 +242,7 @@ interface IOprfKeyRegistryV3 {
     /// @param oprfKeyId The registered OPRF key id.
     /// @param producers Bitmask of the producing party ids. Exactly `threshold` bits within `numPeers` must be set.
     /// @return sessionId The id of the new session.
-    function initReshare(uint160 oprfKeyId, uint16 producers) external returns (uint32 sessionId);
+    function initReshare(uint160 oprfKeyId, uint64 producers) external returns (uint32 sessionId);
 
     /// @notice Ends an active session without a result by setting it to `ABORTED`. The key id can be started again
     /// with a new session.
@@ -271,14 +283,13 @@ interface IOprfKeyRegistryV3 {
     /// @param oprfKeyId The OPRF key id.
     function getOprfPublicKey(uint160 oprfKeyId) external view returns (BabyJubJub.Affine memory);
 
-    /// @notice Returns the OPRF public key of a registered key together with its epoch.
+    /// @notice Returns a registered key: its OPRF public key, its epoch and the id of its active session.
     /// @param oprfKeyId The OPRF key id.
-    /// @return key The OPRF public key.
-    /// @return epoch The id of the session that registered the current shares.
-    function getOprfPublicKeyAndEpoch(uint160 oprfKeyId)
-        external
-        view
-        returns (BabyJubJub.Affine memory key, uint32 epoch);
+    /// @return The registered key. It is never marked as deleted, since a deleted key reverts with `DeletedId`.
+    function getOprfPublicKeyAndEpoch(uint160 oprfKeyId) external view returns (OprfKey memory);
+
+    /// @notice The id the next session gets. Session ids are unique across all keys and never reset.
+    function nextSessionId() external view returns (uint32);
 
     /// @notice The number of entries in the append-only list of deleted key ids.
     function deletedKeyCount() external view returns (uint256);
