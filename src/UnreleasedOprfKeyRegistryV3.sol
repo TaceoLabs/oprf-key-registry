@@ -24,8 +24,15 @@ import {OprfKeyGen} from "./OprfKeyGen.sol";
 ///   key ids.
 /// - Adds a pause switch for the owner (`PausableUpgradeable`, namespaced storage): while paused, `initKeyGen` and
 ///   `initReshare` revert. Running sessions can still be finalized or aborted.
+/// - Adds `initialize` for new deployments. It is `reinitializer(2)`, since V1 used version 1.
 /// @custom:oz-upgrades-from OprfKeyRegistryV2
 contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, PausableUpgradeable, UUPSUpgradeable {
+    /// @notice The most parties the registry supports, the width of the producer bitmask of a session.
+    uint16 public constant MAX_PEERS = 16;
+
+    /// @dev The session id of the first session of a new deployment. 0 is reserved for "no active session".
+    uint32 internal constant FIRST_SESSION_ID = 1;
+
     // ==================================
     //   STORAGE: LAYOUT OF V2, DO NOT REORDER
     // ==================================
@@ -79,6 +86,25 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         _disableInitializers();
     }
 
+    /// @notice Initializes a new deployment.
+    /// @param _owner The owner of the registry.
+    /// @param _keygenAdmin The first key-generation admin.
+    /// @param _threshold The threshold of the setup, between 1 and `_numPeers`.
+    /// @param _numPeers The number of parties of the setup, at most `MAX_PEERS`.
+    function initialize(address _owner, address _keygenAdmin, uint16 _threshold, uint16 _numPeers)
+        external
+        reinitializer(2)
+    {
+        _requireValidSetup(_threshold, _numPeers);
+        __Ownable_init(_owner);
+        __Ownable2Step_init();
+        __Pausable_init();
+        _addKeyGenAdmin(_keygenAdmin);
+        threshold = _threshold;
+        numPeers = _numPeers;
+        nextSessionId = FIRST_SESSION_ID;
+    }
+
     /// @notice Stops `initKeyGen` and `initReshare`. Running sessions can still be finalized or aborted.
     function pause() external onlyOwner {
         _pause();
@@ -87,6 +113,19 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// @notice Resumes `initKeyGen` and `initReshare`.
     function unpause() external onlyOwner {
         _unpause();
+    }
+
+    function _requireValidSetup(uint16 _threshold, uint16 _numPeers) internal pure {
+        if (_numPeers > MAX_PEERS) revert IOprfKeyRegistryV3.TooManyPeers(_numPeers);
+        if (_threshold == 0 || _threshold > _numPeers) {
+            revert IOprfKeyRegistryV3.InvalidThreshold(_threshold, _numPeers);
+        }
+    }
+
+    function _addKeyGenAdmin(address admin) internal {
+        keygenAdmins[admin] = true;
+        amountKeygenAdmins += 1;
+        emit IOprfKeyRegistryV3.KeyGenAdminRegistered(admin);
     }
 
     function _authorizeUpgrade(address newImplementation) internal virtual override onlyOwner {}

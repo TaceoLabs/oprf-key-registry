@@ -132,6 +132,11 @@ interface IOprfKeyRegistryV3 {
     /// @param numPeers The number of parties that was requested.
     error TooManyPeers(uint256 numPeers);
 
+    /// @notice Thrown when a setup has a threshold of zero or above the number of parties.
+    /// @param threshold The rejected threshold.
+    /// @param numPeers The number of parties.
+    error InvalidThreshold(uint16 threshold, uint16 numPeers);
+
     /// @notice Thrown when an address is not a registered OPRF peer.
     error NotAParticipant();
 
