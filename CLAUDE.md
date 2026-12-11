@@ -18,6 +18,10 @@ Solidity (Foundry) contracts for the on-chain registry of [TACEO:OPRF](https://g
 - `test/`: Forge tests, split by area (`admin`, `keygen`, `reshare`, upgrade tests).
 - Dependencies are managed with soldeer (`foundry.toml`, `soldeer.lock`). `dependencies/` is git-ignored, install with `forge soldeer install`.
 
+## Current work: OIP-101
+
+`UnreleasedOprfKeyRegistryV3` implements OIP-101, DKG without on-chain verification: the key generation and reshare move off-chain and the registry only starts sessions, registers signed results and lets the admin abort. The spec is in Notion: https://app.notion.com/p/OIP-101-DKG-without-on-chain-verification-41552d23baea8085a62be4b47d97f6f0 (read it with the Notion MCP before changing V3).
+
 # Upgrade safety
 
 The registry is a deployed, upgradeable contract. Storage layout is a hard constraint.
