@@ -6,6 +6,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {ERC165} from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
@@ -30,10 +31,19 @@ import {OprfKeyGen} from "./OprfKeyGen.sol";
 ///   `initReshare` revert. Running sessions can still be finalized or aborted.
 /// - Registers a result with `finalize`, which checks one EIP-712 signature per registered peer and needs no curve
 ///   arithmetic. The registry therefore links no library.
+/// - Keeps ERC165 support. It reports `IOprfKeyRegistryV3` and no longer the interfaces of V1 and V2, whose
+///   functions for the on-chain rounds are gone.
 /// - Adds `initializeV3` for the upgrade of a V2 deployment (`reinitializer(2)`). There is no initializer for a
 ///   fresh proxy: a new deployment is initialized as V2 and then upgraded, like an existing one.
 /// @custom:oz-upgrades-from OprfKeyRegistryV2
-contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, PausableUpgradeable, UUPSUpgradeable {
+contract UnreleasedOprfKeyRegistryV3 is
+    IOprfKeyRegistryV3,
+    Initializable,
+    Ownable2StepUpgradeable,
+    PausableUpgradeable,
+    UUPSUpgradeable,
+    ERC165
+{
     using EnumerableSet for EnumerableSet.UintSet;
 
     /// @notice The most parties the registry supports, the width of the producer bitmask of a session.
@@ -89,7 +99,7 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// of the active session.
     /// @custom:oz-renamed-from oprfKeyRegistry
     /// @custom:oz-retyped-from mapping(uint160 => OprfKeyGen.RegisteredOprfPublicKey)
-    mapping(uint160 => IOprfKeyRegistryV3.OprfKey) internal _oprfKeys;
+    mapping(uint160 => OprfKey) internal _oprfKeys;
 
     // ==================================
     //   STORAGE: ADDED IN V3, APPEND ONLY
@@ -98,7 +108,7 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// @dev The id the next session gets. Never reset, so session ids are unique across all keys.
     uint32 internal _nextSessionId;
     /// @dev Every session ever started, by session id. Ended sessions keep their final status for `getSession`.
-    mapping(uint32 => IOprfKeyRegistryV3.Session) internal _sessions;
+    mapping(uint32 => Session) internal _sessions;
     /// @dev The ids of the sessions that are neither registered nor aborted, for `getActiveSessions`.
     EnumerableSet.UintSet internal _activeSessionIds;
     /// @dev Append-only list of the key ids deleted by this version, read by the nodes to remove their shares.
@@ -132,7 +142,7 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// @custom:oz-upgrades-validate-as-initializer
     /// @custom:oz-upgrades-unsafe-allow missing-initializer-call
     function initializeV3(uint32 firstSessionId) external reinitializer(2) onlyOwner {
-        if (firstSessionId == 0) revert IOprfKeyRegistryV3.InvalidFirstSessionId();
+        if (firstSessionId == 0) revert InvalidFirstSessionId();
         _requireValidSetup();
         __Pausable_init();
         _nextSessionId = firstSessionId;
@@ -142,8 +152,7 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     //          OWNER FUNCTIONS
     // ==================================
 
-    /// @notice Registers the OPRF peers and assigns party ids by position. Reverts while a session is active.
-    /// @param peerAddresses The peer addresses, `numPeers` many and distinct.
+    /// @inheritdoc IOprfKeyRegistryV3
     function registerOprfPeers(address[] calldata peerAddresses) external onlyOwner {
         _requireNoActiveSessions();
         _requireValidPeers(peerAddresses);
@@ -152,64 +161,56 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         _isContractReady = true;
     }
 
-    /// @notice Grants key-generation admin permissions to an address.
-    /// @param admin The admin address to register.
+    /// @inheritdoc IOprfKeyRegistryV3
     function addKeyGenAdmin(address admin) external onlyOwner {
         if (_keygenAdmins[admin]) return;
         _keygenAdmins[admin] = true;
         ++_amountKeygenAdmins;
-        emit IOprfKeyRegistryV3.KeyGenAdminRegistered(admin);
+        emit KeyGenAdminRegistered(admin);
     }
 
-    /// @notice Revokes key-generation admin permissions from an address.
-    /// @param admin The admin address to revoke.
+    /// @inheritdoc IOprfKeyRegistryV3
     function revokeKeyGenAdmin(address admin) external onlyOwner {
         if (!_keygenAdmins[admin]) return;
         delete _keygenAdmins[admin];
         --_amountKeygenAdmins;
-        emit IOprfKeyRegistryV3.KeyGenAdminRevoked(admin);
+        emit KeyGenAdminRevoked(admin);
     }
 
-    /// @notice Stops `initKeyGen` and `initReshare`, for example during an incident or a maintenance window.
-    /// Running sessions can still be finalized or aborted.
+    /// @inheritdoc IOprfKeyRegistryV3
     function pause() external onlyOwner {
         _pause();
     }
 
-    /// @notice Resumes `initKeyGen` and `initReshare`.
+    /// @inheritdoc IOprfKeyRegistryV3
     function unpause() external onlyOwner {
         _unpause();
+    }
+
+    /// @inheritdoc IOprfKeyRegistryV3
+    function paused() public view override(IOprfKeyRegistryV3, PausableUpgradeable) returns (bool) {
+        return super.paused();
     }
 
     // ==================================
     //          ADMIN FUNCTIONS
     // ==================================
 
-    /// @notice Starts a key generation for a new OPRF key id with all parties as producers.
-    /// @param oprfKeyId The OPRF key id. Must be non-zero, unused and not deleted.
-    /// @return sessionId The id of the new session.
+    /// @inheritdoc IOprfKeyRegistryV3
     function initKeyGen(uint160 oprfKeyId) external onlyAdmin whenNotPaused returns (uint32 sessionId) {
         _requireReady();
         _requireUnusedKeyId(oprfKeyId);
-        sessionId = _startSession(oprfKeyId, IOprfKeyRegistryV3.SessionKind.KEY_GEN, _allParties());
-        emit IOprfKeyRegistryV3.KeyGenStarted(sessionId, oprfKeyId);
+        sessionId = _startSession(oprfKeyId, SessionKind.KEY_GEN, _allParties());
+        emit KeyGenStarted(sessionId, oprfKeyId);
     }
 
-    /// @notice Starts a reshare of a registered key. The registry derives the producers: starting at party id
-    /// `sessionId mod numPeers`, the next `threshold` party ids, wrapping around. This assumes that every party
-    /// holds a share of the key.
-    /// @param oprfKeyId The registered OPRF key id.
-    /// @return sessionId The id of the new session.
+    /// @inheritdoc IOprfKeyRegistryV3
     function initReshare(uint160 oprfKeyId) external onlyAdmin whenNotPaused returns (uint32 sessionId) {
         _requireReady();
         return _startReshare(oprfKeyId, _deriveProducers(_nextSessionId));
     }
 
-    /// @notice Starts a reshare of a registered key with explicit producers, for maintenance such as replacing
-    /// a node operator.
-    /// @param oprfKeyId The registered OPRF key id.
-    /// @param producers Bitmask of the producing party ids. Exactly `threshold` bits within `numPeers` must be set.
-    /// @return sessionId The id of the new session.
+    /// @inheritdoc IOprfKeyRegistryV3
     function initReshare(uint160 oprfKeyId, uint64 producers)
         external
         onlyAdmin
@@ -221,68 +222,56 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         return _startReshare(oprfKeyId, producers);
     }
 
-    /// @notice Ends an active session without a result by setting it to `ABORTED`. The key id can be started again
-    /// with a new session.
-    /// @param sessionId The active session to abort.
+    /// @inheritdoc IOprfKeyRegistryV3
     function abort(uint32 sessionId) external onlyAdmin {
-        IOprfKeyRegistryV3.Session storage session = _getActiveSession(sessionId);
-        _endSession(sessionId, session, IOprfKeyRegistryV3.SessionStatus.ABORTED);
-        emit IOprfKeyRegistryV3.SessionAborted(sessionId, session.oprfKeyId);
+        Session storage session = _getActiveSession(sessionId);
+        _endSession(sessionId, session, SessionStatus.ABORTED);
+        emit SessionAborted(sessionId, session.oprfKeyId);
     }
 
-    /// @notice Deletes a registered OPRF key. Reverts for an unknown or deleted key, and while a session of the
-    /// key is active. The key id is appended to the deletion list and can never be used again.
-    /// @param oprfKeyId The OPRF key id to delete.
+    /// @inheritdoc IOprfKeyRegistryV3
     function deleteKey(uint160 oprfKeyId) external onlyAdmin {
-        IOprfKeyRegistryV3.OprfKey storage registered = _getRegisteredKey(oprfKeyId);
+        OprfKey storage registered = _getRegisteredKey(oprfKeyId);
         _requireNoActiveSession(oprfKeyId, registered.activeSessionId);
         _markDeleted(oprfKeyId);
-        emit IOprfKeyRegistryV3.KeyDeleted(oprfKeyId);
+        emit KeyDeleted(oprfKeyId);
     }
 
     // ==================================
     //          PUBLIC FUNCTIONS
     // ==================================
 
-    /// @notice Registers the result of an active session. The signatures are the authorization, so anyone who holds
-    /// them can call this. A key generation registers the public key of the result. A reshare keeps the key, so its
-    /// result must carry the registered one. Sets the epoch of the key to the session id and sets the session to
-    /// `REGISTERED`.
-    /// @param result The result of the session.
-    /// @param signatures One EIP-712 signature over `result` per registered participant, in party id order.
-    function finalize(IOprfKeyRegistryV3.Result calldata result, bytes[] calldata signatures) external {
-        IOprfKeyRegistryV3.Session storage session = _getActiveSession(result.sessionId);
+    /// @inheritdoc IOprfKeyRegistryV3
+    function finalize(Result calldata result, bytes[] calldata signatures) external {
+        Session storage session = _getActiveSession(result.sessionId);
         _requireKeyOfSession(result, session.oprfKeyId);
         _requireValidPublicKey(result, session.kind);
         _requireSignedByAllPeers(_hashResult(result), signatures);
         _registerKey(result, session.kind);
-        _endSession(result.sessionId, session, IOprfKeyRegistryV3.SessionStatus.REGISTERED);
-        emit IOprfKeyRegistryV3.SessionRegistered(result.sessionId, result.oprfKeyId);
+        _endSession(result.sessionId, session, SessionStatus.REGISTERED);
+        emit SessionRegistered(result.sessionId, result.oprfKeyId);
     }
 
     // ==================================
     //               VIEWS
     // ==================================
 
-    /// @notice Returns a session, including one that has ended.
-    /// @param sessionId The session id.
-    /// @return The session. Its status is `NONE` for an id that was never used.
-    function getSession(uint32 sessionId) external view returns (IOprfKeyRegistryV3.Session memory) {
+    /// @notice Whether the registry implements an interface (ERC165): `IOprfKeyRegistryV3` and `IERC165`.
+    /// @param interfaceId The ERC165 id of the interface.
+    function supportsInterface(bytes4 interfaceId) public view override returns (bool) {
+        return interfaceId == type(IOprfKeyRegistryV3).interfaceId || super.supportsInterface(interfaceId);
+    }
+
+    /// @inheritdoc IOprfKeyRegistryV3
+    function getSession(uint32 sessionId) external view returns (Session memory) {
         return _sessions[sessionId];
     }
 
-    /// @notice Returns all active sessions. Only key-gen admins start sessions and a key has at most one active
-    /// session, so the set stays small.
-    /// @return sessionIds The ids of the active sessions, in no particular order.
-    /// @return sessions The sessions, in the order of `sessionIds`.
-    function getActiveSessions()
-        external
-        view
-        returns (uint32[] memory sessionIds, IOprfKeyRegistryV3.Session[] memory sessions)
-    {
+    /// @inheritdoc IOprfKeyRegistryV3
+    function getActiveSessions() external view returns (uint32[] memory sessionIds, Session[] memory sessions) {
         uint256 count = _activeSessionIds.length();
         sessionIds = new uint32[](count);
-        sessions = new IOprfKeyRegistryV3.Session[](count);
+        sessions = new Session[](count);
         for (uint256 i = 0; i < count; ++i) {
             uint32 sessionId = SafeCast.toUint32(_activeSessionIds.at(i));
             sessionIds[i] = sessionId;
@@ -290,77 +279,68 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         }
     }
 
-    /// @notice Returns the OPRF public key of a registered key.
-    /// @param oprfKeyId The OPRF key id.
+    /// @inheritdoc IOprfKeyRegistryV3
     function getOprfPublicKey(uint160 oprfKeyId) external view returns (BabyJubJub.Affine memory) {
         return _getRegisteredKey(oprfKeyId).key;
     }
 
-    /// @notice Returns a registered key: its OPRF public key, its epoch and the id of its active session.
-    /// @param oprfKeyId The OPRF key id.
-    /// @return The registered key. It is never marked as deleted, since a deleted key reverts with `DeletedId`.
-    function getOprfPublicKeyAndEpoch(uint160 oprfKeyId) external view returns (IOprfKeyRegistryV3.OprfKey memory) {
+    /// @inheritdoc IOprfKeyRegistryV3
+    function getOprfPublicKeyAndEpoch(uint160 oprfKeyId) external view returns (OprfKey memory) {
         return _getRegisteredKey(oprfKeyId);
     }
 
-    /// @notice The id the next session gets. Session ids are unique across all keys and never reset.
+    /// @inheritdoc IOprfKeyRegistryV3
     function nextSessionId() external view returns (uint32) {
         return _nextSessionId;
     }
 
-    /// @notice The number of entries in the append-only list of deleted key ids.
-    /// @dev The list holds the keys deleted with `deleteKey`. On a deployment that was upgraded to this version,
-    /// keys deleted before the upgrade are not listed.
+    /// @inheritdoc IOprfKeyRegistryV3
     function deletedKeyCount() external view returns (uint256) {
         return _deletedKeyIds.length;
     }
 
-    /// @notice Returns a range of the list of deleted key ids.
-    /// @param from The first index.
-    /// @param to The index after the last one. Must not exceed `deletedKeyCount()`.
+    /// @inheritdoc IOprfKeyRegistryV3
     function getDeletedKeyIds(uint256 from, uint256 to) external view returns (uint160[] memory ids) {
-        if (from > to || to > _deletedKeyIds.length) revert IOprfKeyRegistryV3.InvalidRange(from, to);
+        if (from > to || to > _deletedKeyIds.length) revert InvalidRange(from, to);
         ids = new uint160[](to - from);
         for (uint256 i = 0; i < ids.length; ++i) {
             ids[i] = _deletedKeyIds[from + i];
         }
     }
 
-    /// @notice Returns the registered peer addresses, indexed by party id.
+    /// @inheritdoc IOprfKeyRegistryV3
     function getPeerAddresses() external view returns (address[] memory) {
         return _peerAddresses;
     }
 
-    /// @notice Returns the party id of a registered OPRF peer. Reverts with `NotAParticipant` otherwise.
-    /// @param participant The peer address.
+    /// @inheritdoc IOprfKeyRegistryV3
     function getPartyIdForParticipant(address participant) external view returns (uint256) {
         OprfKeyGen.OprfPeer memory peer = _addressToPeer[participant];
-        if (!peer.isParticipant) revert IOprfKeyRegistryV3.NotAParticipant();
+        if (!peer.isParticipant) revert NotAParticipant();
         return peer.partyId;
     }
 
-    /// @notice Whether the contract is ready, i.e. `registerOprfPeers` has completed.
+    /// @inheritdoc IOprfKeyRegistryV3
     function isContractReady() external view returns (bool) {
         return _isContractReady;
     }
 
-    /// @notice Returns whether the given address is a key-generation admin.
-    /// @param admin The address to check.
+    /// @inheritdoc IOprfKeyRegistryV3
     function keygenAdmins(address admin) external view returns (bool) {
         return _keygenAdmins[admin];
     }
 
-    /// @notice The number of key-generation admins.
+    /// @inheritdoc IOprfKeyRegistryV3
     function amountKeygenAdmins() external view returns (uint256) {
         return _amountKeygenAdmins;
     }
 
-    /// @notice The threshold of the setup.
+    /// @inheritdoc IOprfKeyRegistryV3
     function threshold() external view returns (uint16) {
         return _threshold;
     }
 
-    /// @notice The number of parties of the setup.
+    /// @inheritdoc IOprfKeyRegistryV3
     function numPeers() external view returns (uint16) {
         return _numPeers;
     }
@@ -371,9 +351,9 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
 
     /// @dev Checks the stored threshold and number of parties. The producer bitmask of a session relies on it.
     function _requireValidSetup() internal view {
-        if (_numPeers > MAX_PEERS) revert IOprfKeyRegistryV3.TooManyPeers(_numPeers);
+        if (_numPeers > MAX_PEERS) revert TooManyPeers(_numPeers);
         if (_threshold == 0 || _threshold > _numPeers) {
-            revert IOprfKeyRegistryV3.InvalidThreshold(_threshold, _numPeers);
+            revert InvalidThreshold(_threshold, _numPeers);
         }
     }
 
@@ -381,12 +361,12 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     function _requireNoActiveSessions() internal view {
         if (_activeSessionIds.length() == 0) return;
         uint32 sessionId = SafeCast.toUint32(_activeSessionIds.at(0));
-        revert IOprfKeyRegistryV3.SessionActive(_sessions[sessionId].oprfKeyId, sessionId);
+        revert SessionActive(_sessions[sessionId].oprfKeyId, sessionId);
     }
 
     function _requireValidPeers(address[] calldata peerAddresses) internal view {
-        if (peerAddresses.length != _numPeers) revert IOprfKeyRegistryV3.UnexpectedAmountPeers(_numPeers);
-        if (!_isDistinct(peerAddresses)) revert IOprfKeyRegistryV3.PartiesNotDistinct();
+        if (peerAddresses.length != _numPeers) revert UnexpectedAmountPeers(_numPeers);
+        if (!_isDistinct(peerAddresses)) revert PartiesNotDistinct();
     }
 
     function _isDistinct(address[] calldata addresses) internal pure returns (bool) {
@@ -404,7 +384,7 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         for (uint16 partyId = 0; partyId < peerAddresses.length; ++partyId) {
             address oldPeer = partyId < registeredCount ? _peerAddresses[partyId] : address(0);
             address newPeer = peerAddresses[partyId];
-            if (oldPeer != newPeer) emit IOprfKeyRegistryV3.OprfPeerChanged(partyId, oldPeer, newPeer);
+            if (oldPeer != newPeer) emit OprfPeerChanged(partyId, oldPeer, newPeer);
         }
     }
 
@@ -419,48 +399,44 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     }
 
     function _requireAdmin() internal view {
-        if (!_keygenAdmins[msg.sender]) revert IOprfKeyRegistryV3.OnlyAdmin();
+        if (!_keygenAdmins[msg.sender]) revert OnlyAdmin();
     }
 
     /// @dev A session needs a session counter and registered peers. A proxy that was upgraded without
     /// `initializeV3` has no session counter, so its first session would get the reserved session id 0.
     function _requireReady() internal view {
-        if (_nextSessionId == 0) revert IOprfKeyRegistryV3.ImplementationNotInitialized();
-        if (!_isContractReady) revert IOprfKeyRegistryV3.NotReady();
+        if (_nextSessionId == 0) revert ImplementationNotInitialized();
+        if (!_isContractReady) revert NotReady();
     }
 
     function _requireUnusedKeyId(uint160 oprfKeyId) internal view {
-        if (oprfKeyId == 0) revert IOprfKeyRegistryV3.InvalidKeyId();
-        if (_isDeleted(oprfKeyId)) revert IOprfKeyRegistryV3.DeletedId(oprfKeyId);
-        IOprfKeyRegistryV3.OprfKey storage registered = _oprfKeys[oprfKeyId];
-        if (_hasPublicKey(registered)) revert IOprfKeyRegistryV3.AlreadyRegistered(oprfKeyId);
+        if (oprfKeyId == 0) revert InvalidKeyId();
+        if (_isDeleted(oprfKeyId)) revert DeletedId(oprfKeyId);
+        OprfKey storage registered = _oprfKeys[oprfKeyId];
+        if (_hasPublicKey(registered)) revert AlreadyRegistered(oprfKeyId);
         _requireNoActiveSession(oprfKeyId, registered.activeSessionId);
     }
 
     function _requireValidProducers(uint64 producers) internal view {
         if (producers & ~_allParties() != 0 || _countParties(producers) != _threshold) {
-            revert IOprfKeyRegistryV3.InvalidProducers(producers);
+            revert InvalidProducers(producers);
         }
     }
 
     function _startReshare(uint160 oprfKeyId, uint64 producers) internal returns (uint32 sessionId) {
-        IOprfKeyRegistryV3.OprfKey storage registered = _getRegisteredKey(oprfKeyId);
+        OprfKey storage registered = _getRegisteredKey(oprfKeyId);
         _requireNoActiveSession(oprfKeyId, registered.activeSessionId);
-        sessionId = _startSession(oprfKeyId, IOprfKeyRegistryV3.SessionKind.RESHARE, producers);
-        emit IOprfKeyRegistryV3.ReshareStarted(sessionId, oprfKeyId, producers);
+        sessionId = _startSession(oprfKeyId, SessionKind.RESHARE, producers);
+        emit ReshareStarted(sessionId, oprfKeyId, producers);
     }
 
     function _requireNoActiveSession(uint160 oprfKeyId, uint32 activeSessionId) internal pure {
-        if (activeSessionId != 0) revert IOprfKeyRegistryV3.SessionActive(oprfKeyId, activeSessionId);
+        if (activeSessionId != 0) revert SessionActive(oprfKeyId, activeSessionId);
     }
 
-    function _startSession(uint160 oprfKeyId, IOprfKeyRegistryV3.SessionKind kind, uint64 producers)
-        internal
-        returns (uint32 sessionId)
-    {
+    function _startSession(uint160 oprfKeyId, SessionKind kind, uint64 producers) internal returns (uint32 sessionId) {
         sessionId = _nextSessionId++;
-        _sessions[sessionId] =
-            IOprfKeyRegistryV3.Session(oprfKeyId, producers, kind, IOprfKeyRegistryV3.SessionStatus.ACTIVE);
+        _sessions[sessionId] = Session(oprfKeyId, producers, kind, SessionStatus.ACTIVE);
         _activeSessionIds.add(sessionId);
         _oprfKeys[oprfKeyId].activeSessionId = sessionId;
     }
@@ -485,34 +461,27 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         }
     }
 
-    function _getActiveSession(uint32 sessionId) internal view returns (IOprfKeyRegistryV3.Session storage session) {
+    function _getActiveSession(uint32 sessionId) internal view returns (Session storage session) {
         session = _sessions[sessionId];
-        if (session.status != IOprfKeyRegistryV3.SessionStatus.ACTIVE) {
-            revert IOprfKeyRegistryV3.SessionNotActive(sessionId);
+        if (session.status != SessionStatus.ACTIVE) {
+            revert SessionNotActive(sessionId);
         }
     }
 
-    function _endSession(
-        uint32 sessionId,
-        IOprfKeyRegistryV3.Session storage session,
-        IOprfKeyRegistryV3.SessionStatus status
-    ) internal {
+    function _endSession(uint32 sessionId, Session storage session, SessionStatus status) internal {
         session.status = status;
         _activeSessionIds.remove(sessionId);
         _oprfKeys[session.oprfKeyId].activeSessionId = 0;
     }
 
-    function _requireKeyOfSession(IOprfKeyRegistryV3.Result calldata result, uint160 oprfKeyId) internal pure {
+    function _requireKeyOfSession(Result calldata result, uint160 oprfKeyId) internal pure {
         if (result.oprfKeyId != oprfKeyId) {
-            revert IOprfKeyRegistryV3.KeyIdMismatch(result.sessionId, result.oprfKeyId);
+            revert KeyIdMismatch(result.sessionId, result.oprfKeyId);
         }
     }
 
-    function _requireValidPublicKey(IOprfKeyRegistryV3.Result calldata result, IOprfKeyRegistryV3.SessionKind kind)
-        internal
-        view
-    {
-        if (kind == IOprfKeyRegistryV3.SessionKind.KEY_GEN) {
+    function _requireValidPublicKey(Result calldata result, SessionKind kind) internal view {
+        if (kind == SessionKind.KEY_GEN) {
             _requireValidGeneratedKey(result.oprfPublicKey);
         } else {
             _requireRegisteredPublicKey(result);
@@ -522,15 +491,15 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// @dev A key generation must not register the empty key, which stands for "no key". The key is otherwise
     /// opaque to the registry: that it is a valid public key is the responsibility of the peers that signed it.
     function _requireValidGeneratedKey(BabyJubJub.Affine calldata publicKey) internal pure {
-        if (publicKey.x == 0 && publicKey.y == 0) revert IOprfKeyRegistryV3.InvalidPublicKey();
+        if (publicKey.x == 0 && publicKey.y == 0) revert InvalidPublicKey();
     }
 
     /// @dev A reshare keeps the key, so its result must carry the registered one. This is the only place where the
     /// outcome of a reshare is compared with the registry before the nodes replace their shares.
-    function _requireRegisteredPublicKey(IOprfKeyRegistryV3.Result calldata result) internal view {
+    function _requireRegisteredPublicKey(Result calldata result) internal view {
         BabyJubJub.Affine storage registered = _oprfKeys[result.oprfKeyId].key;
         if (result.oprfPublicKey.x != registered.x || result.oprfPublicKey.y != registered.y) {
-            revert IOprfKeyRegistryV3.PublicKeyMismatch();
+            revert PublicKeyMismatch();
         }
     }
 
@@ -541,7 +510,7 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         for (uint256 partyId = 0; signedByAll && partyId < peerCount; ++partyId) {
             signedByAll = _isSignedBy(_peerAddresses[partyId], digest, signatures[partyId]);
         }
-        if (!signedByAll) revert IOprfKeyRegistryV3.InvalidSignatures();
+        if (!signedByAll) revert InvalidSignatures();
     }
 
     /// @dev A failed recovery yields the zero address. The error is checked as well, so that it never counts as the
@@ -552,7 +521,7 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     }
 
     /// @dev The EIP-712 digest of a result under the domain of this registry.
-    function _hashResult(IOprfKeyRegistryV3.Result calldata result) internal view returns (bytes32) {
+    function _hashResult(Result calldata result) internal view returns (bytes32) {
         bytes32 publicKeyHash = keccak256(abi.encode(AFFINE_TYPEHASH, result.oprfPublicKey.x, result.oprfPublicKey.y));
         bytes32 resultHash = keccak256(
             abi.encode(RESULT_TYPEHASH, result.sessionId, result.oprfKeyId, publicKeyHash, result.transcriptHash)
@@ -566,9 +535,9 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     }
 
     /// @dev The id of the session becomes the epoch of the key. Only a key generation stores a public key.
-    function _registerKey(IOprfKeyRegistryV3.Result calldata result, IOprfKeyRegistryV3.SessionKind kind) internal {
-        IOprfKeyRegistryV3.OprfKey storage registered = _oprfKeys[result.oprfKeyId];
-        if (kind == IOprfKeyRegistryV3.SessionKind.KEY_GEN) registered.key = result.oprfPublicKey;
+    function _registerKey(Result calldata result, SessionKind kind) internal {
+        OprfKey storage registered = _oprfKeys[result.oprfKeyId];
+        if (kind == SessionKind.KEY_GEN) registered.key = result.oprfPublicKey;
         registered.epoch = result.sessionId;
     }
 
@@ -579,15 +548,15 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         _deletedKeyIds.push(oprfKeyId);
     }
 
-    function _getRegisteredKey(uint160 oprfKeyId) internal view returns (IOprfKeyRegistryV3.OprfKey storage) {
-        if (_isDeleted(oprfKeyId)) revert IOprfKeyRegistryV3.DeletedId(oprfKeyId);
-        IOprfKeyRegistryV3.OprfKey storage registered = _oprfKeys[oprfKeyId];
-        if (!_hasPublicKey(registered)) revert IOprfKeyRegistryV3.UnknownId(oprfKeyId);
+    function _getRegisteredKey(uint160 oprfKeyId) internal view returns (OprfKey storage) {
+        if (_isDeleted(oprfKeyId)) revert DeletedId(oprfKeyId);
+        OprfKey storage registered = _oprfKeys[oprfKeyId];
+        if (!_hasPublicKey(registered)) revert UnknownId(oprfKeyId);
         return registered;
     }
 
     /// @dev The empty point stands for "no key": a key id has a public key once its key generation is registered.
-    function _hasPublicKey(IOprfKeyRegistryV3.OprfKey storage registered) internal view returns (bool) {
+    function _hasPublicKey(OprfKey storage registered) internal view returns (bool) {
         return registered.key.x != 0 || registered.key.y != 0;
     }
 
