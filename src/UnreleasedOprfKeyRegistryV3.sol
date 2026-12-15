@@ -24,8 +24,8 @@ import {OprfKeyGen} from "./OprfKeyGen.sol";
 ///   key ids.
 /// - Adds a pause switch for the owner (`PausableUpgradeable`, namespaced storage): while paused, `initKeyGen` and
 ///   `initReshare` revert. Running sessions can still be finalized or aborted.
-/// - There is no initializer for a fresh proxy: a new deployment is initialized as V2 and then upgraded, like an
-///   existing one.
+/// - Adds `initializeV3` for the upgrade of a V2 deployment (`reinitializer(2)`). There is no initializer for a
+///   fresh proxy: a new deployment is initialized as V2 and then upgraded, like an existing one.
 /// @custom:oz-upgrades-from OprfKeyRegistryV2
 contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, PausableUpgradeable, UUPSUpgradeable {
     /// @notice The most parties the registry supports, the width of the producer bitmask of a session.
@@ -89,12 +89,27 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     uint160[] internal _deletedKeyIds;
 
     // ==================================
-    //            CONSTRUCTOR
+    //    CONSTRUCTOR AND INITIALIZER
     // ==================================
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
         _disableInitializers();
+    }
+
+    /// @notice Initializes the upgrade of a V2 deployment. Call it through `upgradeToAndCall` as the owner.
+    /// Reverts for a deployment whose threshold or number of parties this version does not support.
+    /// @param firstSessionId The id of the first session, 1 for a new deployment. Must be above the highest epoch
+    /// in use, since the id of a session becomes the epoch of its key. This is not checked: keys are not enumerable.
+    /// @dev Does not initialize `Ownable` on purpose: the owner was set when the proxy was initialized as V1, and
+    /// this function is restricted to that owner.
+    /// @custom:oz-upgrades-validate-as-initializer
+    /// @custom:oz-upgrades-unsafe-allow missing-initializer-call
+    function initializeV3(uint32 firstSessionId) external reinitializer(2) onlyOwner {
+        if (firstSessionId == 0) revert IOprfKeyRegistryV3.InvalidFirstSessionId();
+        _requireValidSetup();
+        __Pausable_init();
+        _nextSessionId = firstSessionId;
     }
 
     // ==================================
@@ -115,6 +130,11 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     // ==================================
     //               VIEWS
     // ==================================
+
+    /// @notice The id the next session gets. Session ids are unique across all keys and never reset.
+    function nextSessionId() external view returns (uint32) {
+        return _nextSessionId;
+    }
 
     /// @notice Whether the contract is ready, i.e. `registerOprfPeers` has completed.
     function isContractReady() external view returns (bool) {
@@ -140,6 +160,18 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     /// @notice The number of parties of the setup.
     function numPeers() external view returns (uint16) {
         return _numPeers;
+    }
+
+    // ==================================
+    //         INTERNAL FUNCTIONS
+    // ==================================
+
+    /// @dev Checks the stored threshold and number of parties. The producer bitmask of a session relies on it.
+    function _requireValidSetup() internal view {
+        if (_numPeers > MAX_PEERS) revert IOprfKeyRegistryV3.TooManyPeers(_numPeers);
+        if (_threshold == 0 || _threshold > _numPeers) {
+            revert IOprfKeyRegistryV3.InvalidThreshold(_threshold, _numPeers);
+        }
     }
 
     ////////////////////////////////////////////////////////////
