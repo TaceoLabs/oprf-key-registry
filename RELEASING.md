@@ -11,10 +11,18 @@ it serves as the reference for storage-layout validation of the next version.
    append-only via inheritance: never modify or reorder state in a released contract, only append
    new variables in the derived contract. There is intentionally no `__gap` (see the note in
    `OprfKeyRegistry.sol`).
+   A version that drops behavior of the previous one (for example V3, which removes the on-chain
+   rounds) does not inherit it. It re-declares the previous storage layout slot by slot instead, in
+   the same order and with the same types. State it no longer uses stays as a `__deprecated_*`
+   placeholder (annotated `@custom:oz-renamed-from`), because removing it would shift the slots
+   after it; the new version never writes it. New state is appended after the re-declared layout.
 2. Annotate the contract with `/// @custom:oz-upgrades-from <PreviousContract>` and keep a
    NatSpec change list of everything the version adds.
 3. If the new version adds state that needs initialization, add an
    `initializeVN() reinitializer(N)` function and call it via `upgradeToAndCall`.
+   A version that does not inherit the previous one gets no initializer for a fresh proxy. A new
+   deployment is initialized as the last version that has one (`OprfKeyRegistryV2`, through the
+   initializer of v1) and then upgraded version by version, so every proxy has the same history.
 4. CI validates upgrade safety on every push (`.github/workflows/is_upgradable.yml`, backed by
    `@openzeppelin/upgrades-core validate`). Run it locally with:
 
@@ -32,9 +40,10 @@ it serves as the reference for storage-layout validation of the next version.
 1. Rename the staged files and contracts, dropping the `Unreleased` prefix
    (`UnreleasedOprfKeyRegistryV3` -> `OprfKeyRegistryV3`), and update all references in
    `test/` and `script/deploy/`. Keep the `@custom:oz-upgrades-from` annotation.
-2. Point the deploy scripts at the new version so fresh deployments start on it
+2. Point the deploy scripts at the new version so fresh deployments end up on it
    (`script/deploy/OprfKeyRegistryImpl.s.sol`, `OprfKeyRegistry.s.sol`,
-   `OprfKeyRegistryWithDeps.s.sol`).
+   `OprfKeyRegistryWithDeps.s.sol`). For a version without an initializer for a fresh proxy, the
+   scripts deploy the proxy with the last version that has one and upgrade it from there.
 3. Regenerate the changelog: `just changelog` (git-cliff over conventional commits, config in
    `cliff.toml`).
 4. Merge, then tag: `git tag vX.Y.Z && git push origin vX.Y.Z`. The tag triggers
