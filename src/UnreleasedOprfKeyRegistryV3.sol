@@ -129,6 +129,34 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     //          OWNER FUNCTIONS
     // ==================================
 
+    /// @notice Registers the OPRF peers and assigns party ids by position. Reverts while a session is active.
+    /// @param peerAddresses The peer addresses, `numPeers` many and distinct.
+    function registerOprfPeers(address[] calldata peerAddresses) external onlyOwner {
+        _requireNoActiveSessions();
+        _requireValidPeers(peerAddresses);
+        _emitChangedPeers(peerAddresses);
+        _replacePeers(peerAddresses);
+        _isContractReady = true;
+    }
+
+    /// @notice Grants key-generation admin permissions to an address.
+    /// @param admin The admin address to register.
+    function addKeyGenAdmin(address admin) external onlyOwner {
+        if (_keygenAdmins[admin]) return;
+        _keygenAdmins[admin] = true;
+        ++_amountKeygenAdmins;
+        emit IOprfKeyRegistryV3.KeyGenAdminRegistered(admin);
+    }
+
+    /// @notice Revokes key-generation admin permissions from an address.
+    /// @param admin The admin address to revoke.
+    function revokeKeyGenAdmin(address admin) external onlyOwner {
+        if (!_keygenAdmins[admin]) return;
+        delete _keygenAdmins[admin];
+        --_amountKeygenAdmins;
+        emit IOprfKeyRegistryV3.KeyGenAdminRevoked(admin);
+    }
+
     /// @notice Stops `initKeyGen` and `initReshare`, for example during an incident or a maintenance window.
     /// Running sessions can still be finalized or aborted.
     function pause() external onlyOwner {
@@ -314,6 +342,47 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         if (_threshold == 0 || _threshold > _numPeers) {
             revert IOprfKeyRegistryV3.InvalidThreshold(_threshold, _numPeers);
         }
+    }
+
+    /// @dev The participants of a running session must not change, since all of them have to sign its result.
+    function _requireNoActiveSessions() internal view {
+        if (_activeSessionIds.length() == 0) return;
+        uint32 sessionId = SafeCast.toUint32(_activeSessionIds.at(0));
+        revert IOprfKeyRegistryV3.SessionActive(_sessions[sessionId].oprfKeyId, sessionId);
+    }
+
+    function _requireValidPeers(address[] calldata peerAddresses) internal view {
+        if (peerAddresses.length != _numPeers) revert IOprfKeyRegistryV3.UnexpectedAmountPeers(_numPeers);
+        if (!_isDistinct(peerAddresses)) revert IOprfKeyRegistryV3.PartiesNotDistinct();
+    }
+
+    function _isDistinct(address[] calldata addresses) internal pure returns (bool) {
+        for (uint256 i = 0; i < addresses.length; ++i) {
+            for (uint256 j = i + 1; j < addresses.length; ++j) {
+                if (addresses[i] == addresses[j]) return false;
+            }
+        }
+        return true;
+    }
+
+    /// @dev Emits for every party id whose address changes. Must run before the peers are replaced.
+    function _emitChangedPeers(address[] calldata peerAddresses) internal {
+        uint256 registeredCount = _peerAddresses.length;
+        for (uint16 partyId = 0; partyId < peerAddresses.length; ++partyId) {
+            address oldPeer = partyId < registeredCount ? _peerAddresses[partyId] : address(0);
+            address newPeer = peerAddresses[partyId];
+            if (oldPeer != newPeer) emit IOprfKeyRegistryV3.OprfPeerChanged(partyId, oldPeer, newPeer);
+        }
+    }
+
+    function _replacePeers(address[] calldata peerAddresses) internal {
+        for (uint256 i = 0; i < _peerAddresses.length; ++i) {
+            delete _addressToPeer[_peerAddresses[i]];
+        }
+        for (uint16 partyId = 0; partyId < peerAddresses.length; ++partyId) {
+            _addressToPeer[peerAddresses[partyId]] = OprfKeyGen.OprfPeer({isParticipant: true, partyId: partyId});
+        }
+        _peerAddresses = peerAddresses;
     }
 
     function _requireAdmin() internal view {
