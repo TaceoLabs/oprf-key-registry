@@ -14,6 +14,12 @@ abstract contract OprfKeyRegistryV3TestBase is Test {
     uint16 internal constant THRESHOLD = 2;
     uint16 internal constant NUM_PEERS = 3;
 
+    // Producer bitmasks of the three parties: bit `i` is party `i`.
+    uint64 internal constant PARTIES_0_AND_1 = 3;
+    uint64 internal constant PARTIES_0_AND_2 = 5;
+    uint64 internal constant PARTIES_1_AND_2 = 6;
+    uint64 internal constant ALL_PARTIES = 7;
+
     // The peers, in party id order.
     address internal alice = address(0xA11CE);
     address internal bob = address(0xB0B);

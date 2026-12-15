@@ -207,6 +207,56 @@ contract OprfKeyRegistryV3UpgradeTest is OprfKeyRegistryV3TestBase {
     }
 
     // ==================================
+    //      SESSIONS AFTER THE UPGRADE
+    // ==================================
+
+    /// @dev Without `initializeV3` there is no session counter, and the first session would get the reserved id 0.
+    function test_Init_RevertsOnProxyUpgradedWithoutInitializer() public {
+        _runV2KeyGen(registryV2, KEY_ID);
+        registryV2.upgradeToAndCall(address(new UnreleasedOprfKeyRegistryV3()), "");
+        UnreleasedOprfKeyRegistryV3 registry = UnreleasedOprfKeyRegistryV3(address(registryV2));
+
+        vm.startPrank(taceoAdmin);
+        vm.expectRevert(IOprfKeyRegistryV3.ImplementationNotInitialized.selector);
+        registry.initKeyGen(DELETED_KEY_ID);
+        vm.expectRevert(IOprfKeyRegistryV3.ImplementationNotInitialized.selector);
+        registry.initReshare(KEY_ID);
+        vm.expectRevert(IOprfKeyRegistryV3.ImplementationNotInitialized.selector);
+        registry.initReshare(KEY_ID, PARTIES_0_AND_1);
+        vm.stopPrank();
+    }
+
+    function test_InitKeyGen_RevertsForV2DeletedKey() public {
+        UnreleasedOprfKeyRegistryV3 registry = _upgradeToV3WithLiveAndDeletedKey();
+
+        vm.prank(taceoAdmin);
+        vm.expectRevert(abi.encodeWithSelector(IOprfKeyRegistryV3.DeletedId.selector, DELETED_KEY_ID));
+        registry.initKeyGen(DELETED_KEY_ID);
+    }
+
+    function test_InitReshare_RevertsForV2DeletedKey() public {
+        UnreleasedOprfKeyRegistryV3 registry = _upgradeToV3WithLiveAndDeletedKey();
+
+        vm.prank(taceoAdmin);
+        vm.expectRevert(abi.encodeWithSelector(IOprfKeyRegistryV3.DeletedId.selector, DELETED_KEY_ID));
+        registry.initReshare(DELETED_KEY_ID);
+    }
+
+    // ==================================
+    //     deleteKey AFTER THE UPGRADE
+    // ==================================
+
+    function test_DeleteKey_RevertsForV2DeletedKey() public {
+        UnreleasedOprfKeyRegistryV3 registry = _upgradeToV3WithLiveAndDeletedKey();
+
+        vm.prank(taceoAdmin);
+        vm.expectRevert(abi.encodeWithSelector(IOprfKeyRegistryV3.DeletedId.selector, DELETED_KEY_ID));
+        registry.deleteKey(DELETED_KEY_ID);
+
+        assertEq(registry.deletedKeyCount(), 0);
+    }
+
+    // ==================================
     //        UPGRADE AWAY FROM V3
     // ==================================
 
@@ -245,6 +295,18 @@ contract OprfKeyRegistryV3UpgradeTest is OprfKeyRegistryV3TestBase {
         assertEq(registered.epoch, 0);
         vm.expectRevert(abi.encodeWithSelector(IOprfKeyRegistry.DeletedId.selector, DELETED_KEY_ID));
         registryV2.getOprfPublicKeyAndEpoch(DELETED_KEY_ID);
+    }
+
+    /// @dev `deleteKey` must remove the public key, otherwise V2 would serve the deleted key again.
+    function test_Rollback_ToV2DoesNotRestoreKeyDeletedUnderV3() public {
+        UnreleasedOprfKeyRegistryV3 registry = _upgradeToV3WithLiveAndDeletedKey();
+        vm.prank(taceoAdmin);
+        registry.deleteKey(KEY_ID);
+
+        registry.upgradeToAndCall(address(new OprfKeyRegistryV2()), "");
+
+        vm.expectRevert(abi.encodeWithSelector(IOprfKeyRegistry.UnknownId.selector, KEY_ID));
+        registryV2.getOprfPublicKeyAndEpoch(KEY_ID);
     }
 
     // ==================================
