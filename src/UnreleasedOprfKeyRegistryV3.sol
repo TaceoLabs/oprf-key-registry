@@ -6,6 +6,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+import {BabyJubJub} from "@taceo/babyjubjub/BabyJubJub.sol";
 import {IOprfKeyRegistryV3} from "./IOprfKeyRegistryV3.sol";
 import {OprfKeyGen} from "./OprfKeyGen.sol";
 
@@ -131,9 +132,53 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
     //               VIEWS
     // ==================================
 
+    /// @notice Returns the OPRF public key of a registered key.
+    /// @param oprfKeyId The OPRF key id.
+    function getOprfPublicKey(uint160 oprfKeyId) external view returns (BabyJubJub.Affine memory) {
+        return _getRegisteredKey(oprfKeyId).key;
+    }
+
+    /// @notice Returns a registered key: its OPRF public key, its epoch and the id of its active session.
+    /// @param oprfKeyId The OPRF key id.
+    /// @return The registered key. It is never marked as deleted, since a deleted key reverts with `DeletedId`.
+    function getOprfPublicKeyAndEpoch(uint160 oprfKeyId) external view returns (IOprfKeyRegistryV3.OprfKey memory) {
+        return _getRegisteredKey(oprfKeyId);
+    }
+
     /// @notice The id the next session gets. Session ids are unique across all keys and never reset.
     function nextSessionId() external view returns (uint32) {
         return _nextSessionId;
+    }
+
+    /// @notice The number of entries in the append-only list of deleted key ids.
+    /// @dev The list holds the keys deleted with `deleteKey`. On a deployment that was upgraded to this version,
+    /// keys deleted before the upgrade are not listed.
+    function deletedKeyCount() external view returns (uint256) {
+        return _deletedKeyIds.length;
+    }
+
+    /// @notice Returns a range of the list of deleted key ids.
+    /// @param from The first index.
+    /// @param to The index after the last one. Must not exceed `deletedKeyCount()`.
+    function getDeletedKeyIds(uint256 from, uint256 to) external view returns (uint160[] memory ids) {
+        if (from > to || to > _deletedKeyIds.length) revert IOprfKeyRegistryV3.InvalidRange(from, to);
+        ids = new uint160[](to - from);
+        for (uint256 i = 0; i < ids.length; ++i) {
+            ids[i] = _deletedKeyIds[from + i];
+        }
+    }
+
+    /// @notice Returns the registered peer addresses, indexed by party id.
+    function getPeerAddresses() external view returns (address[] memory) {
+        return _peerAddresses;
+    }
+
+    /// @notice Returns the party id of a registered OPRF peer. Reverts with `NotAParticipant` otherwise.
+    /// @param participant The peer address.
+    function getPartyIdForParticipant(address participant) external view returns (uint256) {
+        OprfKeyGen.OprfPeer memory peer = _addressToPeer[participant];
+        if (!peer.isParticipant) revert IOprfKeyRegistryV3.NotAParticipant();
+        return peer.partyId;
     }
 
     /// @notice Whether the contract is ready, i.e. `registerOprfPeers` has completed.
@@ -172,6 +217,26 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         if (_threshold == 0 || _threshold > _numPeers) {
             revert IOprfKeyRegistryV3.InvalidThreshold(_threshold, _numPeers);
         }
+    }
+
+    function _getRegisteredKey(uint160 oprfKeyId) internal view returns (IOprfKeyRegistryV3.OprfKey storage) {
+        if (_isDeleted(oprfKeyId)) revert IOprfKeyRegistryV3.DeletedId(oprfKeyId);
+        IOprfKeyRegistryV3.OprfKey storage registered = _oprfKeys[oprfKeyId];
+        if (!_hasPublicKey(registered)) revert IOprfKeyRegistryV3.UnknownId(oprfKeyId);
+        return registered;
+    }
+
+    /// @dev The empty point stands for "no key": a key id has a public key once its key generation is registered.
+    function _hasPublicKey(IOprfKeyRegistryV3.OprfKey storage registered) internal view returns (bool) {
+        return registered.key.x != 0 || registered.key.y != 0;
+    }
+
+    function _isDeleted(uint160 oprfKeyId) internal view returns (bool) {
+        return _oprfKeys[oprfKeyId].deleted || _isDeletedUnderV2(oprfKeyId);
+    }
+
+    function _isDeletedUnderV2(uint160 oprfKeyId) internal view returns (bool) {
+        return __deprecated_runningKeyGens[oprfKeyId].currentRound == OprfKeyGen.Round.DELETED;
     }
 
     ////////////////////////////////////////////////////////////

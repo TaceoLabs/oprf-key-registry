@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.20;
 
+import {Contributions} from "./Contributions.t.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {OprfKeyRegistry} from "../src/OprfKeyRegistry.sol";
 import {OprfKeyRegistryV2} from "../src/OprfKeyRegistryV2.sol";
@@ -8,7 +9,7 @@ import {Test} from "forge-std/Test.sol";
 import {UnreleasedOprfKeyRegistryV3} from "../src/UnreleasedOprfKeyRegistryV3.sol";
 import {Verifier as VerifierKeyGen13} from "../src/VerifierKeyGen13.sol";
 
-/// @dev Deploys V3 by upgrading a V2 deployment.
+/// @dev Deploys V3 by upgrading a V2 deployment, and runs a V2 key generation to have state to preserve.
 abstract contract OprfKeyRegistryV3TestBase is Test {
     uint16 internal constant THRESHOLD = 2;
     uint16 internal constant NUM_PEERS = 3;
@@ -59,5 +60,61 @@ abstract contract OprfKeyRegistryV3TestBase is Test {
         bytes memory initData = abi.encodeCall(UnreleasedOprfKeyRegistryV3.initializeV3, (firstSessionId));
         registryV2.upgradeToAndCall(address(implementation), initData);
         return UnreleasedOprfKeyRegistryV3(address(registryV2));
+    }
+
+    function _runV2KeyGen(OprfKeyRegistryV2 registry, uint160 oprfKeyId) internal {
+        vm.prank(taceoAdmin);
+        registry.initKeyGen(oprfKeyId);
+
+        vm.prank(bob);
+        registry.addRound1KeyGenContribution(oprfKeyId, Contributions.bobKeyGenRound1Contribution());
+        vm.prank(alice);
+        registry.addRound1KeyGenContribution(oprfKeyId, Contributions.aliceKeyGenRound1Contribution());
+        vm.prank(carol);
+        registry.addRound1KeyGenContribution(oprfKeyId, Contributions.carolKeyGenRound1Contribution());
+
+        vm.prank(bob);
+        registry.addRound2Contribution(oprfKeyId, Contributions.bobKeyGenRound2Contribution());
+        vm.prank(alice);
+        registry.addRound2Contribution(oprfKeyId, Contributions.aliceKeyGenRound2Contribution());
+        vm.prank(carol);
+        registry.addRound2Contribution(oprfKeyId, Contributions.carolKeyGenRound2Contribution());
+
+        vm.prank(alice);
+        registry.addRound3Contribution(oprfKeyId);
+        vm.prank(bob);
+        registry.addRound3Contribution(oprfKeyId);
+        vm.prank(carol);
+        registry.addRound3Contribution(oprfKeyId);
+    }
+
+    /// @dev Reshares a generated key with alice and bob as producers, which raises its epoch by one.
+    function _runV2Reshare(OprfKeyRegistryV2 registry, uint160 oprfKeyId) internal {
+        vm.prank(taceoAdmin);
+        registry.initReshare(oprfKeyId);
+
+        vm.prank(bob);
+        registry.addRound1ReshareContribution(oprfKeyId, Contributions.bobReshare1Round1Contribution());
+        vm.prank(alice);
+        registry.addRound1ReshareContribution(oprfKeyId, Contributions.aliceReshare1Round1Contribution());
+        vm.prank(carol);
+        registry.addRound1ReshareContribution(oprfKeyId, Contributions.carolReshare1Round1Contribution());
+
+        vm.prank(alice);
+        registry.addRound2Contribution(oprfKeyId, Contributions.aliceReshare1Round2Contribution());
+        vm.prank(bob);
+        registry.addRound2Contribution(oprfKeyId, Contributions.bobReshare1Round2Contribution());
+
+        vm.prank(alice);
+        registry.addRound3Contribution(oprfKeyId);
+        vm.prank(bob);
+        registry.addRound3Contribution(oprfKeyId);
+        vm.prank(carol);
+        registry.addRound3Contribution(oprfKeyId);
+    }
+
+    function _deleteV2Key(OprfKeyRegistryV2 registry, uint160 oprfKeyId) internal {
+        vm.prank(taceoAdmin);
+        registry.deleteOprfPublicKey(oprfKeyId);
     }
 }
