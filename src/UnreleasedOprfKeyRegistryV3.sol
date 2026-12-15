@@ -5,7 +5,9 @@ import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Ini
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {BabyJubJub} from "@taceo/babyjubjub/BabyJubJub.sol";
 import {IOprfKeyRegistryV3} from "./IOprfKeyRegistryV3.sol";
@@ -26,6 +28,8 @@ import {OprfKeyGen} from "./OprfKeyGen.sol";
 ///   key ids.
 /// - Adds a pause switch for the owner (`PausableUpgradeable`, namespaced storage): while paused, `initKeyGen` and
 ///   `initReshare` revert. Running sessions can still be finalized or aborted.
+/// - Registers a result with `finalize`, which checks one EIP-712 signature per registered peer and needs no curve
+///   arithmetic. The registry therefore links no library.
 /// - Adds `initializeV3` for the upgrade of a V2 deployment (`reinitializer(2)`). There is no initializer for a
 ///   fresh proxy: a new deployment is initialized as V2 and then upgraded, like an existing one.
 /// @custom:oz-upgrades-from OprfKeyRegistryV2
@@ -34,6 +38,15 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
 
     /// @notice The most parties the registry supports, the width of the producer bitmask of a session.
     uint16 public constant MAX_PEERS = 64;
+
+    // The EIP-712 types of the result that the peers sign. The domain has no name and no version, so that a
+    // signature stays valid across upgrades of the registry.
+    bytes32 internal constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(uint256 chainId,address verifyingContract)");
+    bytes32 internal constant AFFINE_TYPEHASH = keccak256("Affine(uint256 x,uint256 y)");
+    bytes32 internal constant RESULT_TYPEHASH = keccak256(
+        "Result(uint32 sessionId,uint160 oprfKeyId,Affine oprfPublicKey,bytes32 transcriptHash)Affine(uint256 x,uint256 y)"
+    );
 
     // ==================================
     //   STORAGE: LAYOUT OF V2, DO NOT REORDER
@@ -225,6 +238,26 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         _requireNoActiveSession(oprfKeyId, registered.activeSessionId);
         _markDeleted(oprfKeyId);
         emit IOprfKeyRegistryV3.KeyDeleted(oprfKeyId);
+    }
+
+    // ==================================
+    //          PUBLIC FUNCTIONS
+    // ==================================
+
+    /// @notice Registers the result of an active session. The signatures are the authorization, so anyone who holds
+    /// them can call this. A key generation registers the public key of the result. A reshare keeps the key, so its
+    /// result must carry the registered one. Sets the epoch of the key to the session id and sets the session to
+    /// `REGISTERED`.
+    /// @param result The result of the session.
+    /// @param signatures One EIP-712 signature over `result` per registered participant, in party id order.
+    function finalize(IOprfKeyRegistryV3.Result calldata result, bytes[] calldata signatures) external {
+        IOprfKeyRegistryV3.Session storage session = _getActiveSession(result.sessionId);
+        _requireKeyOfSession(result, session.oprfKeyId);
+        _requireValidPublicKey(result, session.kind);
+        _requireSignedByAllPeers(_hashResult(result), signatures);
+        _registerKey(result, session.kind);
+        _endSession(result.sessionId, session, IOprfKeyRegistryV3.SessionStatus.REGISTERED);
+        emit IOprfKeyRegistryV3.SessionRegistered(result.sessionId, result.oprfKeyId);
     }
 
     // ==================================
@@ -467,6 +500,76 @@ contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, 
         session.status = status;
         _activeSessionIds.remove(sessionId);
         _oprfKeys[session.oprfKeyId].activeSessionId = 0;
+    }
+
+    function _requireKeyOfSession(IOprfKeyRegistryV3.Result calldata result, uint160 oprfKeyId) internal pure {
+        if (result.oprfKeyId != oprfKeyId) {
+            revert IOprfKeyRegistryV3.KeyIdMismatch(result.sessionId, result.oprfKeyId);
+        }
+    }
+
+    function _requireValidPublicKey(IOprfKeyRegistryV3.Result calldata result, IOprfKeyRegistryV3.SessionKind kind)
+        internal
+        view
+    {
+        if (kind == IOprfKeyRegistryV3.SessionKind.KEY_GEN) {
+            _requireValidGeneratedKey(result.oprfPublicKey);
+        } else {
+            _requireRegisteredPublicKey(result);
+        }
+    }
+
+    /// @dev A key generation must not register the empty key, which stands for "no key". The key is otherwise
+    /// opaque to the registry: that it is a valid public key is the responsibility of the peers that signed it.
+    function _requireValidGeneratedKey(BabyJubJub.Affine calldata publicKey) internal pure {
+        if (publicKey.x == 0 && publicKey.y == 0) revert IOprfKeyRegistryV3.InvalidPublicKey();
+    }
+
+    /// @dev A reshare keeps the key, so its result must carry the registered one. This is the only place where the
+    /// outcome of a reshare is compared with the registry before the nodes replace their shares.
+    function _requireRegisteredPublicKey(IOprfKeyRegistryV3.Result calldata result) internal view {
+        BabyJubJub.Affine storage registered = _oprfKeys[result.oprfKeyId].key;
+        if (result.oprfPublicKey.x != registered.x || result.oprfPublicKey.y != registered.y) {
+            revert IOprfKeyRegistryV3.PublicKeyMismatch();
+        }
+    }
+
+    /// @dev Requires exactly one valid signature per registered peer, in party id order.
+    function _requireSignedByAllPeers(bytes32 digest, bytes[] calldata signatures) internal view {
+        uint256 peerCount = _peerAddresses.length;
+        bool signedByAll = signatures.length == peerCount;
+        for (uint256 partyId = 0; signedByAll && partyId < peerCount; ++partyId) {
+            signedByAll = _isSignedBy(_peerAddresses[partyId], digest, signatures[partyId]);
+        }
+        if (!signedByAll) revert IOprfKeyRegistryV3.InvalidSignatures();
+    }
+
+    /// @dev A failed recovery yields the zero address. The error is checked as well, so that it never counts as the
+    /// signature of a peer that was registered with the zero address.
+    function _isSignedBy(address signer, bytes32 digest, bytes calldata signature) internal pure returns (bool) {
+        (address recovered, ECDSA.RecoverError recoverError,) = ECDSA.tryRecoverCalldata(digest, signature);
+        return recoverError == ECDSA.RecoverError.NoError && recovered == signer;
+    }
+
+    /// @dev The EIP-712 digest of a result under the domain of this registry.
+    function _hashResult(IOprfKeyRegistryV3.Result calldata result) internal view returns (bytes32) {
+        bytes32 publicKeyHash = keccak256(abi.encode(AFFINE_TYPEHASH, result.oprfPublicKey.x, result.oprfPublicKey.y));
+        bytes32 resultHash = keccak256(
+            abi.encode(RESULT_TYPEHASH, result.sessionId, result.oprfKeyId, publicKeyHash, result.transcriptHash)
+        );
+        return MessageHashUtils.toTypedDataHash(_domainSeparator(), resultHash);
+    }
+
+    /// @dev Computed on every call: behind a proxy `address(this)` is the proxy, and the chain id changes on a fork.
+    function _domainSeparator() internal view returns (bytes32) {
+        return keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    }
+
+    /// @dev The id of the session becomes the epoch of the key. Only a key generation stores a public key.
+    function _registerKey(IOprfKeyRegistryV3.Result calldata result, IOprfKeyRegistryV3.SessionKind kind) internal {
+        IOprfKeyRegistryV3.OprfKey storage registered = _oprfKeys[result.oprfKeyId];
+        if (kind == IOprfKeyRegistryV3.SessionKind.KEY_GEN) registered.key = result.oprfPublicKey;
+        registered.epoch = result.sessionId;
     }
 
     /// @dev Clears the public key and the epoch, so that only the deleted marker remains of the key.
