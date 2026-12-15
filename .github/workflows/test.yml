@@ -23,6 +23,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        with:
+          version: v1.10.1
 
       - name: Show Forge version
         run: forge --version
@@ -40,4 +42,6 @@ jobs:
         run: forge lint -vvv
 
       - name: Run Forge tests
+        env:
+          FORGE_SNAPSHOT_CHECK: true
         run: forge test -vvv
