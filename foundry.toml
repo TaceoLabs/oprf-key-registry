@@ -19,6 +19,11 @@ remappings = [
     "@taceo/babyjubjub/=dependencies/babyjubjub-1.3.0/src/",
 ]
 
+[invariant]
+fail_on_revert = true
+runs = 64
+depth = 200
+
 [lint]
 exclude_lints = [
   "screaming-snake-case-const",
