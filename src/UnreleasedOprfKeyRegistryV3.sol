@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+import {IOprfKeyRegistryV3} from "./IOprfKeyRegistryV3.sol";
+import {OprfKeyGen} from "./OprfKeyGen.sol";
+
+/// @title OPRF Key Registry V3
+/// @notice Third version of `OprfKeyRegistry`: the key generation and reshare run off-chain and the registry only
+/// starts a session, registers its result once every participant signed it, and lets the admin abort it.
+/// @dev Change list for this version:
+/// - Does not inherit `OprfKeyRegistryV2`. The storage layout of V2 is re-declared slot by slot, so that an upgrade
+///   keeps all registered keys, peers and admins. State that V3 no longer uses stays as `__deprecated_*` placeholder
+///   because removing it would shift the slots after it. V3 never writes the placeholders.
+/// - The only read of a placeholder is the deleted marker of `__deprecated_runningKeyGens`, so that a key id deleted
+///   under V2 can never be used again.
+/// - `_oprfKeys` extends the registered key of V2 within the slot of its epoch by the deleted marker and the id of
+///   the active session of the key.
+/// - Adds the session counter, the sessions, the index of the active sessions and the append-only list of deleted
+///   key ids.
+/// - There is no initializer for a fresh proxy: a new deployment is initialized as V2 and then upgraded, like an
+///   existing one.
+/// @custom:oz-upgrades-from OprfKeyRegistryV2
+contract UnreleasedOprfKeyRegistryV3 is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable {
+    /// @notice The most parties the registry supports, the width of the producer bitmask of a session.
+    uint16 public constant MAX_PEERS = 64;
+
+    // ==================================
+    //   STORAGE: LAYOUT OF V2, DO NOT REORDER
+    // ==================================
+
+    /// @dev Whether `registerOprfPeers` has completed.
+    /// @custom:oz-renamed-from isContractReady
+    bool internal _isContractReady;
+
+    /// @dev The key-generation admins.
+    /// @custom:oz-renamed-from keygenAdmins
+    mapping(address => bool) internal _keygenAdmins;
+    /// @dev The number of key-generation admins.
+    /// @custom:oz-renamed-from amountKeygenAdmins
+    uint256 internal _amountKeygenAdmins;
+
+    /// @dev Placeholder that keeps the storage layout. Never read or written.
+    /// @custom:oz-renamed-from keyGenVerifier
+    address private __deprecated_keyGenVerifier;
+    /// @dev The threshold of the setup.
+    /// @custom:oz-renamed-from threshold
+    uint16 internal _threshold;
+    /// @dev The number of parties of the setup.
+    /// @custom:oz-renamed-from numPeers
+    uint16 internal _numPeers;
+
+    /// @dev The registered peer addresses, indexed by party id. `finalize` checks the signers against it.
+    /// @custom:oz-renamed-from peerAddresses
+    address[] internal _peerAddresses;
+    /// @dev The party id of every registered peer, for `getPartyIdForParticipant`.
+    /// @custom:oz-renamed-from addressToPeer
+    mapping(address => OprfKeyGen.OprfPeer) internal _addressToPeer;
+
+    /// @dev Placeholder that keeps the storage layout. Only its deleted marker is read, so that a key id deleted
+    /// there can never be used again.
+    /// @custom:oz-renamed-from runningKeyGens
+    mapping(uint160 => OprfKeyGen.OprfKeyGenState) private __deprecated_runningKeyGens;
+
+    /// @dev The state of every OPRF key id: the registered public key with its epoch, the deleted marker and the id
+    /// of the active session.
+    /// @custom:oz-renamed-from oprfKeyRegistry
+    /// @custom:oz-retyped-from mapping(uint160 => OprfKeyGen.RegisteredOprfPublicKey)
+    mapping(uint160 => IOprfKeyRegistryV3.OprfKey) internal _oprfKeys;
+
+    // ==================================
+    //   STORAGE: ADDED IN V3, APPEND ONLY
+    // ==================================
+
+    /// @dev The id the next session gets. Never reset, so session ids are unique across all keys.
+    uint32 internal _nextSessionId;
+    /// @dev Every session ever started, by session id. Ended sessions keep their final status for `getSession`.
+    mapping(uint32 => IOprfKeyRegistryV3.Session) internal _sessions;
+    /// @dev The ids of the sessions that are neither registered nor aborted, for `getActiveSessions`.
+    EnumerableSet.UintSet internal _activeSessionIds;
+    /// @dev Append-only list of the key ids deleted by this version, read by the nodes to remove their shares.
+    /// Keys deleted under V2 are not listed, `_isDeletedUnderV2` recognizes them.
+    uint160[] internal _deletedKeyIds;
+
+    // ==================================
+    //            CONSTRUCTOR
+    // ==================================
+
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    // ==================================
+    //               VIEWS
+    // ==================================
+
+    /// @notice Whether the contract is ready, i.e. `registerOprfPeers` has completed.
+    function isContractReady() external view returns (bool) {
+        return _isContractReady;
+    }
+
+    /// @notice Returns whether the given address is a key-generation admin.
+    /// @param admin The address to check.
+    function keygenAdmins(address admin) external view returns (bool) {
+        return _keygenAdmins[admin];
+    }
+
+    /// @notice The number of key-generation admins.
+    function amountKeygenAdmins() external view returns (uint256) {
+        return _amountKeygenAdmins;
+    }
+
+    /// @notice The threshold of the setup.
+    function threshold() external view returns (uint16) {
+        return _threshold;
+    }
+
+    /// @notice The number of parties of the setup.
+    function numPeers() external view returns (uint16) {
+        return _numPeers;
+    }
+
+    ////////////////////////////////////////////////////////////
+    //                    Upgrade Authorization               //
+    ////////////////////////////////////////////////////////////
+
+    /// @dev Authorizes the upgrade to a new implementation. Only the owner can upgrade.
+    /// @param newImplementation The address of the new implementation contract.
+    function _authorizeUpgrade(address newImplementation) internal virtual override onlyOwner {}
+
+    // There is intentionally no storage gap. A later version either inherits this contract and appends its state,
+    // or re-declares this storage layout slot by slot and appends its state after it (see RELEASING.md). The upgrade
+    // validation proves that the layouts match.
+}
