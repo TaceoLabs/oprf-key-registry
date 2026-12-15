@@ -3,13 +3,16 @@ pragma solidity ^0.8.20;
 
 import {Contributions} from "./Contributions.t.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {IOprfKeyRegistry} from "../src/IOprfKeyRegistry.sol";
+import {IOprfKeyRegistryV2} from "../src/IOprfKeyRegistryV2.sol";
 import {IOprfKeyRegistryV3} from "../src/IOprfKeyRegistryV3.sol";
 import {OprfKeyGen} from "../src/OprfKeyGen.sol";
 import {OprfKeyRegistryV2} from "../src/OprfKeyRegistryV2.sol";
 import {OprfKeyRegistryV3TestBase} from "./OprfKeyRegistryV3TestBase.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {UnreleasedOprfKeyRegistryV3} from "../src/UnreleasedOprfKeyRegistryV3.sol";
 
 contract OprfKeyRegistryV3UpgradeTest is OprfKeyRegistryV3TestBase {
@@ -177,6 +180,30 @@ contract OprfKeyRegistryV3UpgradeTest is OprfKeyRegistryV3TestBase {
     // ==================================
     //       VIEWS AFTER THE UPGRADE
     // ==================================
+
+    function test_SupportsInterface_ReportsV3AndErc165() public {
+        IERC165 registry = IERC165(address(_upgradeToV3(registryV2, FIRST_SESSION_ID)));
+
+        assertTrue(registry.supportsInterface(type(IOprfKeyRegistryV3).interfaceId));
+        assertTrue(registry.supportsInterface(type(IERC165).interfaceId));
+    }
+
+    /// @dev V3 drops the functions of the on-chain rounds, so it must not report the interfaces of V1 and V2.
+    function test_SupportsInterface_DropsInterfacesOfV1AndV2() public {
+        assertTrue(registryV2.supportsInterface(type(IOprfKeyRegistryV2).interfaceId));
+
+        IERC165 registry = IERC165(address(_upgradeToV3(registryV2, FIRST_SESSION_ID)));
+
+        assertFalse(registry.supportsInterface(type(IOprfKeyRegistry).interfaceId));
+        assertFalse(registry.supportsInterface(type(IOprfKeyRegistryV2).interfaceId));
+    }
+
+    function testFuzz_SupportsInterface_RejectsOtherIds(bytes4 interfaceId) public {
+        vm.assume(interfaceId != type(IOprfKeyRegistryV3).interfaceId && interfaceId != type(IERC165).interfaceId);
+        IERC165 registry = IERC165(address(_upgradeToV3(registryV2, FIRST_SESSION_ID)));
+
+        assertFalse(registry.supportsInterface(interfaceId));
+    }
 
     /// @dev A key deleted under V2 stays deleted without an entry in the deletion list.
     function test_GetOprfPublicKey_RevertsForV2DeletedKey() public {
